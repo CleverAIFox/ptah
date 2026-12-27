@@ -1,0 +1,7 @@
+.DS_Store
+.env
+.claude/settings.local.json
+.env.*
+!.env.example
+# 일회용 작업 폴더. just clean이 묻지 않고 지운다.
+.tmp/

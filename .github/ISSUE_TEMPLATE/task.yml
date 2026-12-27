@@ -1,0 +1,43 @@
+name: 작업
+description: 해야 할 일 하나
+labels: [task]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 무엇을
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: 완료 조건
+      description: 끝났다고 판단하는 기준
+    validations:
+      required: true
+  - type: input
+    id: evidence
+    attributes:
+      label: 근거
+      description: 외부 근거(논문·공식 문서·빅테크 사례)는 vault 이슈·자료 노트 링크로 적는다. 없으면 "없음"
+    validations:
+      required: true
+  - type: textarea
+    id: template-change
+    attributes:
+      label: 템플릿 변경
+      description: 두 곳 이상에서 쓰일 규칙·절차라 aind 템플릿에서 바꿀 것. 없으면 "없음"
+    validations:
+      required: true
+  - type: input
+    id: project-todo
+    attributes:
+      label: 템플릿 밖에서 프로젝트가 따로 할 일
+      description: 없음 / 저장소 이름과 할 일
+    validations:
+      required: true
+  - type: input
+    id: depends
+    attributes:
+      label: 선행
+      description: '먼저 끝나야 하는 이슈. "#번호"로 적는다. 없으면 "없음"'
