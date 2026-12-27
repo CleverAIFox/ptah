@@ -3,7 +3,7 @@
 import pytest
 from fakes import JPEG, PNG, spelling
 
-from ptah import finish, register
+from ptah import db, finish, register
 from ptah.home import Folders
 from ptah.inbox import Problem, read_inbox
 
@@ -60,7 +60,7 @@ def test_edit_of_missing_number_says_so(box, conn):
 def test_edit_clears_the_stamp_and_replaces_art(box, conn):
     root = box()
     register.save(conn, read_inbox(root).songs[0])
-    conn.execute("UPDATE track SET verified_at = now()")
+    conn.execute(f"UPDATE track SET verified_at = {db.NOW}")
     edit(conn, root, artist="크러쉬", art=PNG)
     row = conn.execute(
         "SELECT verified_at, art_mime FROM track JOIN album USING (album_id)"
@@ -76,7 +76,7 @@ def test_finished_mp3_follows_the_new_name(box, conn, tmp_path):
     list(register.polish_all(conn, spelling(), "m"))
     assert [m.did for m in finish.finish_all(conn, where)] == ["만듦"]
     edit(conn, root, title="가끔은")
-    conn.execute("UPDATE track SET verified_at = now()")
+    conn.execute(f"UPDATE track SET verified_at = {db.NOW}")
     list(register.polish_all(conn, spelling(), "m"))
     made = list(finish.finish_all(conn, where))
     assert [(m.name, m.did) for m in made] == [("Crush-가끔은.mp3", "고침")]

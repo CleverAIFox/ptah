@@ -6,6 +6,14 @@ import pytest
 from fakes import JPEG, mp3
 
 
+@pytest.fixture(autouse=True)
+def test_db(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """모든 시험이 저마다의 시험 DB를 쓴다. 진짜 DB의 자리를 쓰지 않는다."""
+    file = tmp_path_factory.mktemp("mac") / "ptah_test.sqlite3"
+    monkeypatch.setenv("PTAH_DB", str(file))
+    return file
+
+
 @pytest.fixture
 def box(tmp_path: Path):
     for d in ("노래", "가사", "앨범아트"):

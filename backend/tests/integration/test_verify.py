@@ -1,6 +1,7 @@
 """확인 도장. 도장 없는 곡은 가사와 mp3로 넘어가지 않는다."""
 
-import psycopg
+import sqlite3
+
 import pytest
 from fakes import PNG, spelling
 
@@ -101,10 +102,11 @@ def test_freed_number_is_used_first(conn, box):
 
 def test_failed_song_leaves_no_hole(conn, box):
     load(conn, box())
-    with pytest.raises(psycopg.errors.CheckViolation):
+    with pytest.raises(sqlite3.IntegrityError, match="track_duration"):
         conn.execute(
-            "INSERT INTO track (album_id, title, artist, duration_ms, source,"
-            " lyrics_raw, lyrics) VALUES (1, '짧음', '가', 1, '애플', '', '')"
+            "INSERT INTO track (track_id, album_id, title, artist, duration_ms,"
+            " source, lyrics_raw, lyrics) VALUES ((SELECT n FROM free_track_id),"
+            " 1, '짧음', '가', 1, '애플', '', '')"
         )
     root = box("둘/가//둘///3:00", "가-둘", 180, "둘", "둘")
     load(conn, root)
@@ -113,7 +115,10 @@ def test_failed_song_leaves_no_hole(conn, box):
 
 def test_lowest_number_comes_first(conn, box):
     load(conn, box())
-    insert = "INSERT INTO album (title, art) VALUES (%s, %s) RETURNING album_id"
+    insert = (
+        "INSERT INTO album (album_id, title, art)"
+        " VALUES ((SELECT n FROM free_album_id), ?, ?) RETURNING album_id"
+    )
     for title in "가나다":
         conn.execute(insert, (title, PNG))
     conn.execute("DELETE FROM album WHERE title IN ('가', '나')")

@@ -1,8 +1,8 @@
 """DB 저장과 다듬기 시험."""
 
+import sqlite3
 from dataclasses import replace
 
-import psycopg
 import pytest
 from fakes import PNG, spelling
 
@@ -51,7 +51,7 @@ def test_same_album_is_stored_once(box, conn):
 
 
 def test_not_an_image_is_refused(box, conn):
-    with pytest.raises(psycopg.errors.IntegrityError):
+    with pytest.raises(sqlite3.IntegrityError, match="art_mime"):
         register.save(conn, read_inbox(box(image=b"<html>")).songs[0])
     assert conn.execute("SELECT count(*) FROM album").fetchone() == (0,)
 
@@ -181,7 +181,7 @@ def test_record_from_before_the_check_version_is_rebuilt(conn, box):
     list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
     old = register._made("m").replace(f" 검사{register.CHECK_VERSION}", "")
     old = old.replace(f"줄{register.LAYOUT_VERSION}", "줄1")
-    conn.execute("UPDATE track SET lyrics_made = %s", (old,))
+    conn.execute("UPDATE track SET lyrics_made = ?", (old,))
     assert register.polish_left(conn, "m") == 1
     assert register.relayout_all(conn, "m") == 1
     assert register.polish_left(conn, "m") == 0
@@ -261,8 +261,8 @@ def test_lyrics_command_skips_the_model_for_layout_only(conn, box, monkeypatch, 
 
     monkeypatch.setattr(cli, "serving", off)
     monkeypatch.setattr(cli, "ask_gemma", off)
-    monkeypatch.setattr(cli.db, "connect", lambda dbname="ptah_test": conn)
-    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.dump")
+    monkeypatch.setattr(cli.db, "connect", lambda: conn)
+    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.sqlite3")
     monkeypatch.setenv("PTAH_HOME", str(pg))
     said = []
     assert cli._lyrics(say=said.append) == 0
@@ -291,8 +291,8 @@ def test_lyrics_command_counts_songs_and_verdicts(conn, box, monkeypatch, pg):
         )
     monkeypatch.setattr(cli, "serving", nullcontext)
     monkeypatch.setattr(cli, "ask_gemma", lambda: spelling(("웬지", "왠지")))
-    monkeypatch.setattr(cli.db, "connect", lambda dbname="ptah_test": conn)
-    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.dump")
+    monkeypatch.setattr(cli.db, "connect", lambda: conn)
+    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.sqlite3")
     monkeypatch.setenv("PTAH_HOME", str(pg))
     said = []
     assert cli._lyrics(say=said.append) == 0

@@ -3,7 +3,7 @@
 import pytest
 from fakes import mp3, spelling
 
-from ptah import finish, register
+from ptah import db, finish, register
 from ptah.home import Folders
 from ptah.inbox import read_inbox
 
@@ -64,6 +64,6 @@ def test_spacing_only_rename_leaves_one_file(conn, ready):
     where, _ = ready
     did(conn, where)
     conn.execute("UPDATE track SET title = '가 끔'")
-    conn.execute("UPDATE track SET verified_at = now()")
+    conn.execute(f"UPDATE track SET verified_at = {db.NOW}")
     assert did(conn, where)[0][1] == "고침"
     assert [p.name for p in where.done.iterdir()] == ["Crush-가 끔.mp3"]

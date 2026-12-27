@@ -3,7 +3,7 @@
 import pytest
 from fakes import spelling
 
-from ptah import cli, db, finish, golden, register
+from ptah import cli, finish, golden, register
 from ptah.home import Folders
 from ptah.inbox import read_inbox
 from ptah.judge import judge_all
@@ -66,8 +66,6 @@ def test_label_writes_pairs_without_the_line(
     path = tmp_path / "words.tsv"
     monkeypatch.setattr(golden.read, "__defaults__", (path,))
     monkeypatch.setattr(golden.write, "__defaults__", (path,))
-    real = db.connect
-    monkeypatch.setattr(db, "connect", lambda: real("ptah_test"))
     answers = iter(["o", "x"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     assert cli.main(["label"]) == 0

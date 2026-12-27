@@ -19,8 +19,8 @@ model {
   judge = system 'gpt-oss-20b(Ollama)' {
     description 'Gemma가 고친 말의 판정. Gemma가 내려간 뒤에 켠다'
   }
-  db = store 'PostgreSQL' {
-    description '곡 정보, 가사, 앨범아트의 원본(OrbStack)'
+  db = store 'SQLite 파일' {
+    description '곡 정보, 가사, 앨범아트의 원본. 맥 안(Application Support/Ptah)'
   }
   ssd = store '외장 SSD' {
     description '노래raw, 완성된 mp3, DB 백업'

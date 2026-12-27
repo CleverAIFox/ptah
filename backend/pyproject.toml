@@ -7,7 +7,6 @@ dependencies = [
     "fastapi>=0.168.5",
     "kiwipiepy>=0.26",
     "mutagen>=1.47",
-    "psycopg[binary]>=3.3",
     "uvicorn>=0.58.0",
 ]
 
