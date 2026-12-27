@@ -257,11 +257,11 @@ def test_answers_are_collected_and_run_once(
 def test_progress_counts_songs_in_human_steps():
     job = api.Job("run")
     job.begin("lyrics", 3)
-    for line in ("✓ 가 - 나", "✕ 다 - 라: 줄 수가 다릅니다", "✓ 마 - 바"):
-        job.say(line)
+    for line in ("✓ 1/3 가 - 나", "✕ 2/3 다 - 라: 줄 수가 다릅니다", "✓ 3/3 마 - 바"):
+        job.say(line)  # cli._lyrics가 내는 모양
     assert (job.stage, job.done, job.total) == ("lyrics", 3, 3)
-    job.say("모름  웬지 → 왠지  (가 - 나)")
-    assert (job.stage, job.done) == ("judge", 1)
+    job.say("1/2 모름  웬지 → 왠지  (가 - 나)")
+    assert (job.stage, job.done, job.total) == ("judge", 1, 2)
     assert job.view()["problems"] == ["다 - 라: 줄 수가 다릅니다"]
 
 
