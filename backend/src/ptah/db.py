@@ -3,6 +3,8 @@
 import hashlib
 import os
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
@@ -20,6 +22,54 @@ ADMIN = "postgres"
 
 class DbProblem(Exception):
     """DB를 쓸 수 없는 이유."""
+
+
+class Busy(Exception):
+    """다른 곳에서 곡을 바꾸는 일이 돌고 있다."""
+
+
+_TURN = 7_268_265  # 곡을 바꾸는 일의 차례표. 명령줄과 화면 서버가 함께 쓴다
+
+
+def take_turn(what: str) -> psycopg.Connection:
+    """곡을 바꾸는 일의 차례를 잡는다. 돌려받은 연결을 닫으면 차례를 놓는다.
+
+    프로세스가 달라도 막도록 PostgreSQL advisory lock을 쓴다.
+    프로세스가 죽으면 연결과 함께 풀린다.
+    """
+    conn = connect()
+    if conn.execute("SELECT pg_try_advisory_lock(%s)", (_TURN,)).fetchone() == (True,):
+        # application_name은 ASCII만 그대로 남아서 한국어 이름을 16진수로 적는다
+        name = "ptah:" + what.encode()[:28].hex()
+        conn.execute("SELECT set_config('application_name', %s, false)", (name,))
+        return conn
+    row = conn.execute(
+        "SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a USING (pid)"
+        " WHERE l.locktype = 'advisory' AND l.objid = %s AND l.granted"
+        " AND l.database ="
+        " (SELECT oid FROM pg_database WHERE datname = current_database())",
+        (_TURN,),
+    ).fetchone()
+    conn.close()
+    holder = _holder(row[0] if row else "")
+    raise Busy(f"{holder}이 아직 돌고 있습니다. 끝난 뒤 다시 하세요")
+
+
+def _holder(name: str) -> str:
+    try:
+        return bytes.fromhex(name.removeprefix("ptah:")).decode()
+    except ValueError:  # 잘린 글자, 다른 프로그램
+        return "다른 작업"
+
+
+@contextmanager
+def one_at_a_time(what: str) -> Iterator[None]:
+    """`take_turn`을 with로 쓴다. 명령줄의 add, lyrics, mp3, run, keep이 쓴다."""
+    conn = take_turn(what)
+    try:
+        yield
+    finally:
+        conn.close()
 
 
 def connect(dbname: str = DB) -> psycopg.Connection:

@@ -317,11 +317,15 @@ def create_app(port: int = PORT) -> FastAPI:
     @app.post("/api/review/words")
     def answer_words(body: Answers) -> dict[str, object]:
         """모아 둔 답을 한 번에 적는다. 원래대로가 있으면 다시 다듬기는 한 번만."""
-        pairs = golden.read()
-        pairs += [golden.Pair(a.before, a.after, a.right) for a in body.answers]
-        golden.write(pairs)
+
+        def write() -> None:
+            pairs = golden.read()
+            pairs += [golden.Pair(a.before, a.after, a.right) for a in body.answers]
+            golden.write(pairs)
+
         wrong = [a.before for a in body.answers if not a.right]
         if not wrong:
+            write()
             return {"command": None}
 
         def undo(job: Job) -> int:
@@ -334,7 +338,8 @@ def create_app(port: int = PORT) -> FastAPI:
                     return code
             return 0
 
-        return start("undo", undo)
+        # 차례를 잡지 못하면(409) 답을 적지 않는다. 화면이 답을 들고 있다가 다시 보낸다
+        return start("undo", undo, first=write)
 
     @app.get("/api/unverified")
     def waiting() -> list[dict[str, object]]:
@@ -502,11 +507,29 @@ def create_app(port: int = PORT) -> FastAPI:
         guard(lambda: set_folders(find_home(), Path(path), folders(find_home()).done))
         return begin("run")
 
-    def start(name: str, command: Callable[[Job], int]) -> dict[str, object]:
+    def start(
+        name: str,
+        command: Callable[[Job], int],
+        first: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """차례를 잡은 뒤에만 `first`를 하고 일을 띄운다.
+
+        차례가 없으면(409) `first`도 하지 않는다.
+        """
         with lock:
             now = state["job"]
             if now is not None and now.code is None:
                 raise HTTPException(409, f"{now.command}이 아직 돌고 있습니다")
+            try:
+                turn = guard(lambda: db.take_turn(f"화면의 {name}"))
+            except db.Busy as e:  # 명령줄에서 돌고 있다
+                raise HTTPException(409, str(e)) from None
+            if first is not None:
+                try:
+                    guard(first)
+                except BaseException:
+                    turn.close()
+                    raise
             job = state["job"] = Job(name)
 
         def work() -> None:
@@ -519,6 +542,8 @@ def create_app(port: int = PORT) -> FastAPI:
                 job.say(f"✕ 예상하지 못한 오류: {e!r}")
                 job.code = 1
                 raise
+            finally:
+                turn.close()
 
         threading.Thread(target=work, daemon=True).start()
         return {"command": name}
