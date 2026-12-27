@@ -1,5 +1,6 @@
 """짝지은 곡을 DB에 넣고, 아직 다듬지 않은 가사를 다듬는다."""
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -7,8 +8,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
-import psycopg
-
+from .db import NOW, Conn
 from .inbox import Entry, Problem, Song, check_mp3, key
 from .judge import JUDGE_VERSION
 from .layout import LAYOUT_VERSION
@@ -26,66 +26,68 @@ from .polish import (
 from .sound import known_fix
 
 _FIND_ALBUM = """
-SELECT album_id FROM album WHERE title = %(title)s AND art_sha256 = sha256(%(art)s)
+SELECT album_id FROM album WHERE title = :title AND art_sha256 = sha256(:art)
 """
 
 _ADD_ALBUM = """
-INSERT INTO album (title, art) VALUES (%(title)s, %(art)s) RETURNING album_id
+INSERT INTO album (album_id, title, art)
+VALUES ((SELECT n FROM free_album_id), :title, :art) RETURNING album_id
 """
 
 _FIND_TRACK = """
 SELECT track_id FROM track
-WHERE lower(artist) = lower(%(artist)s) AND lower(title) = lower(%(title)s)
+WHERE ptah_lower(artist) = ptah_lower(:artist)
+  AND ptah_lower(title) = ptah_lower(:title)
 """
 
 _ADD_TRACK = """
 INSERT INTO track
-  (album_id, title, artist, duration_ms, source, lyrics_raw, lyrics, raw_key)
+  (track_id, album_id, title, artist, duration_ms, source, lyrics_raw, lyrics, raw_key)
 VALUES
-  (%(album_id)s, %(title)s, %(artist)s, %(duration_ms)s, %(source)s,
-   %(raw)s, %(lyrics)s, %(raw_key)s)
+  ((SELECT n FROM free_track_id), :album_id, :title, :artist, :duration_ms, :source,
+   :raw, :lyrics, :raw_key)
 """
 
 # 화면에서 이름을 고친 곡. 처음 넣을 때의 mp3 이름으로 찾는다
 _FIND_RENAMED = """
-SELECT track_id FROM track WHERE raw_key = %s
+SELECT track_id FROM track WHERE raw_key = ?
 """
 
 # 값이 하나도 바뀌지 않으면 건너뛴다
 _CHANGE_TRACK = """
 UPDATE track SET
-  album_id = %(album_id)s, title = %(title)s, artist = %(artist)s,
-  duration_ms = %(duration_ms)s, source = %(source)s, lyrics_raw = %(raw)s,
-  lyrics = CASE WHEN lyrics_raw = %(raw)s THEN lyrics ELSE %(lyrics)s END,
-  lyrics_made = CASE WHEN lyrics_raw = %(raw)s THEN lyrics_made END
-WHERE track_id = %(track_id)s
-  AND (album_id, title, artist, duration_ms, source, lyrics_raw) IS DISTINCT FROM
-      (%(album_id)s, %(title)s, %(artist)s, %(duration_ms)s, %(source)s, %(raw)s)
+  album_id = :album_id, title = :title, artist = :artist,
+  duration_ms = :duration_ms, source = :source, lyrics_raw = :raw,
+  lyrics = CASE WHEN lyrics_raw = :raw THEN lyrics ELSE :lyrics END,
+  lyrics_made = CASE WHEN lyrics_raw = :raw THEN lyrics_made END
+WHERE track_id = :track_id
+  AND (album_id, title, artist, duration_ms, source, lyrics_raw) IS NOT
+      (:album_id, :title, :artist, :duration_ms, :source, :raw)
 """
 
 _ORPHANS = """
-DELETE FROM album a
-WHERE NOT EXISTS (SELECT 1 FROM track t WHERE t.album_id = a.album_id)
+DELETE FROM album
+WHERE NOT EXISTS (SELECT 1 FROM track t WHERE t.album_id = album.album_id)
 """
 
 _NOT_MADE = """
 SELECT track_id, artist, title, lyrics_raw FROM track
-WHERE verified_at IS NOT NULL AND lyrics_made IS DISTINCT FROM %s
+WHERE verified_at IS NOT NULL AND lyrics_made IS NOT ?
 ORDER BY track_id
 """
 
 _EDIT = """
 INSERT INTO lyrics_edit (track_id, line_no, before, after, applied, verdict)
-VALUES (%s, %s, %s, %s, %s, %s)
+VALUES (?, ?, ?, ?, ?, ?)
 """
 
 # 이 말이 들어간 곳을 고쳤던 곡을 다시 다듬게 한다
 _REDO = """
 UPDATE track SET lyrics_made = NULL WHERE track_id IN (
-  SELECT track_id FROM lyrics_edit WHERE applied AND strpos(before, %(word)s) > 0
+  SELECT track_id FROM lyrics_edit WHERE applied AND instr(before, :word) > 0
 ) OR (
-  strpos(replace(lyrics, ' ', ''), replace(%(word)s, ' ', '')) > 0
-  AND strpos(lyrics, %(word)s) = 0
+  instr(replace(lyrics, ' ', ''), replace(:word, ' ', '')) > 0
+  AND instr(lyrics, :word) = 0
 )
 """
 
@@ -99,7 +101,7 @@ class Done:
     why: str
 
 
-def save(conn: psycopg.Connection, song: Song) -> str:
+def save(conn: Conn, song: Song) -> str:
     """한 곡을 넣고 새로 넣음, 고침, 그대로 중 하나를 돌려준다.
 
     먼저 찾아보고 없을 때만 넣는다. ON CONFLICT로 넣으면 겹칠 때마다 번호가
@@ -137,7 +139,7 @@ def save(conn: psycopg.Connection, song: Song) -> str:
 
 
 def update(
-    conn: psycopg.Connection,
+    conn: Conn,
     root: Path,
     track_id: int,
     *,
@@ -159,8 +161,8 @@ def update(
         Problem: 없는 번호, 길이가 1초 이상 다름, mp3가 없음.
     """
     row = conn.execute(
-        "SELECT coalesce(raw_key, lower(artist || '-' || title)) FROM track"
-        " WHERE track_id = %s",
+        "SELECT coalesce(raw_key, ptah_lower(artist || '-' || title)) FROM track"
+        " WHERE track_id = ?",
         (track_id,),
     ).fetchone()
     if row is None:
@@ -190,15 +192,14 @@ def update(
         }
         done = conn.execute(_CHANGE_TRACK, values)
         conn.execute(
-            "UPDATE track SET raw_key = %s WHERE track_id = %s"
-            " AND raw_key IS DISTINCT FROM %s",
+            "UPDATE track SET raw_key = ? WHERE track_id = ? AND raw_key IS NOT ?",
             (raw_key, track_id, raw_key),
         )
         conn.execute(_ORPHANS)
     return "고침" if done.rowcount else "그대로"
 
 
-def unverified(conn: psycopg.Connection) -> list[tuple[int, str]]:
+def unverified(conn: Conn) -> list[tuple[int, str]]:
     """아직 정답과 견주지 않은 곡의 번호와 `노래.txt` 모양의 한 줄."""
     rows = conn.execute(
         "SELECT track_id, t.title, artist, a.title, duration_ms / 1000, source"
@@ -211,17 +212,19 @@ def unverified(conn: psycopg.Connection) -> list[tuple[int, str]]:
     ]
 
 
-def verify(conn: psycopg.Connection, track_ids: list[int]) -> list[int]:
+def verify(conn: Conn, track_ids: list[int]) -> list[int]:
     """확인 도장을 찍는다. 없는 번호가 하나라도 있으면 아무것도 찍지 않는다."""
+    wanted = json.dumps(sorted(set(track_ids)))
     rows = conn.execute(
-        "SELECT track_id FROM track WHERE track_id = ANY(%s)", (track_ids,)
+        "SELECT track_id FROM track WHERE track_id IN (SELECT value FROM json_each(?))",
+        (wanted,),
     ).fetchall()
     if missing := sorted(set(track_ids) - {n for (n,) in rows}):
         return missing
     conn.execute(
-        "UPDATE track SET verified_at = now()"
-        " WHERE track_id = ANY(%s) AND verified_at IS NULL",
-        (track_ids,),
+        f"UPDATE track SET verified_at = {NOW}"
+        " WHERE track_id IN (SELECT value FROM json_each(?)) AND verified_at IS NULL",
+        (wanted,),
     )
     return []
 
@@ -241,7 +244,7 @@ def _verdict(e: Edit) -> str | None:
     return "규칙" if known_fix(e.before, e.after) else None
 
 
-def relayout_all(conn: psycopg.Connection, model: str) -> int:
+def relayout_all(conn: Conn, model: str) -> int:
     """띄어쓰기, 줄, 막는 기준만 바뀐 곡을 모델 없이 다시 만든다. 다시 만든 곡 수.
 
     원본과 모델이 전에 낸 글자 고침으로 만든다. 판정자가 틀리다고 한 고침은 다시 쓰지
@@ -253,7 +256,7 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
     keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
     rows = conn.execute(
         "SELECT track_id, lyrics_raw, lyrics_made FROM track"
-        " WHERE verified_at IS NOT NULL AND lyrics_made IS DISTINCT FROM %s"
+        " WHERE verified_at IS NOT NULL AND lyrics_made IS NOT ?"
         " ORDER BY track_id",
         (made,),
     ).fetchall()
@@ -262,16 +265,16 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
         if old is None or _LAYOUT.sub("", old) != rest:
             continue  # 글자 규칙이나 모델이 바뀌면 polish_all이 처음부터 한다
         edits = conn.execute(
-            "SELECT ctid, line_no, before, after FROM lyrics_edit"
-            " WHERE track_id = %s AND verdict IS DISTINCT FROM '틀림'"
-            " ORDER BY line_no, ctid",
+            "SELECT edit_id, line_no, before, after FROM lyrics_edit"
+            " WHERE track_id = ? AND verdict IS NOT '틀림'"
+            " ORDER BY line_no, edit_id",
             (track_id,),
         ).fetchall()
         result = rebuild(raw, [Edit(n, b, a) for _, n, b, a in edits], keep)
         with conn.transaction():
             saved = conn.execute(
-                "UPDATE track SET lyrics = %s, lyrics_made = %s"
-                " WHERE track_id = %s AND lyrics_raw = %s",
+                "UPDATE track SET lyrics = ?, lyrics_made = ?"
+                " WHERE track_id = ? AND lyrics_raw = ?",
                 (result.text, made, track_id, raw),
             )
             if not saved.rowcount:
@@ -279,24 +282,24 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
             placed = {(e.before, e.after): [] for e in result.edits}
             for e in result.edits:
                 placed[e.before, e.after].append(e.line_no)
-            for ctid, _, before, after in edits:
+            for edit_id, _, before, after in edits:
                 lines = placed.get((before, after))
                 if lines:  # 줄이 옮겨졌으면 줄 번호를 따라 고친다
                     conn.execute(
-                        "UPDATE lyrics_edit SET line_no = %s, applied = true,"
-                        " verdict = coalesce(verdict, %s) WHERE ctid = %s",
-                        (lines.pop(0), _verdict(Edit(0, before, after)), ctid),
+                        "UPDATE lyrics_edit SET line_no = ?, applied = 1,"
+                        " verdict = coalesce(verdict, ?) WHERE edit_id = ?",
+                        (lines.pop(0), _verdict(Edit(0, before, after)), edit_id),
                     )
                 else:  # 찾지 못했거나 막힌 고침은 적용하지 않은 것으로 둔다
                     conn.execute(
-                        "UPDATE lyrics_edit SET applied = false WHERE ctid = %s",
-                        (ctid,),
+                        "UPDATE lyrics_edit SET applied = 0 WHERE edit_id = ?",
+                        (edit_id,),
                     )
         done += 1
     return done
 
 
-def polish_left(conn: psycopg.Connection, model: str) -> int:
+def polish_left(conn: Conn, model: str) -> int:
     """polish_all이 다듬을 곡 수. 화면이 "3/100"을 보이는 데 쓴다."""
     row = conn.execute(
         f"SELECT count(*) FROM ({_NOT_MADE}) t", (_made(model),)
@@ -304,7 +307,7 @@ def polish_left(conn: psycopg.Connection, model: str) -> int:
     return row[0] if row else 0
 
 
-def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]:
+def polish_all(conn: Conn, ask: Ask, model: str) -> Iterator[Done]:
     """다듬지 않았거나 옛 기준으로 다듬은 곡을 한 곡씩 다듬어 저장한다.
 
     규칙, 지시문, 모델이 바뀌면 전체 곡이 대상이 된다. 늘 원본에서 다시 만든다.
@@ -321,13 +324,13 @@ def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]
         with conn.transaction():
             # 그사이 원본이 바뀌었으면 저장하지 않는다
             saved = conn.execute(
-                "UPDATE track SET lyrics = %s, lyrics_made = %s"
-                " WHERE track_id = %s AND lyrics_raw = %s",
+                "UPDATE track SET lyrics = ?, lyrics_made = ?"
+                " WHERE track_id = ? AND lyrics_raw = ?",
                 (result.text, made, track_id, raw),
             )
             if not saved.rowcount:
                 continue
-            conn.execute("DELETE FROM lyrics_edit WHERE track_id = %s", (track_id,))
+            conn.execute("DELETE FROM lyrics_edit WHERE track_id = ?", (track_id,))
             for edits, applied in ((result.edits, True), (result.rejected, False)):
                 for e in edits:
                     verdict = _verdict(e) if applied else None
@@ -336,15 +339,15 @@ def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]
         yield Done(name, result, "")
 
 
-def keep_word(conn: psycopg.Connection, word: str) -> int:
+def keep_word(conn: Conn, word: str) -> int:
     """이 말은 앞으로 이 모양 그대로 둔다(띄어쓰기도). 다시 다듬을 곡 수를 돌려준다."""
     with conn.transaction():
         conn.execute(
             "DELETE FROM lyrics_keep"
-            " WHERE replace(word, ' ', '') = replace(%s, ' ', '')",
+            " WHERE replace(word, ' ', '') = replace(?, ' ', '')",
             (word,),
         )
-        conn.execute("INSERT INTO lyrics_keep VALUES (%s)", (word,))
+        conn.execute("INSERT INTO lyrics_keep VALUES (?)", (word,))
         return conn.execute(_REDO, {"word": word}).rowcount
 
 
@@ -359,7 +362,7 @@ class Change:
     unsure: bool = False  # 판정자가 모름이라고 한 말
 
 
-def changes(conn: psycopg.Connection) -> list[Change]:
+def changes(conn: Conn) -> list[Change]:
     """바뀐 말을 모은다. 띄어쓰기와 글자를 함께 보고, 줄 나누기는 빼고 본다."""
     songs: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
     where: dict[tuple[str, str], str] = {}

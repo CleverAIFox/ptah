@@ -1,29 +1,16 @@
-"""PostgreSQL로 도는 시험. 계정이 환경에 없으면 건너뛴다.
+"""DB 파일까지 쓰는 시험. 시험마다 임시 폴더에 `ptah_test.sqlite3`를 새로 만든다.
 
-    just test-db
-
-`ptah_test`의 public 스키마를 지우고 새로 만든다. 진짜 DB `ptah`는 건드리지 않는다.
+진짜 DB(`~/Library/Application Support/Ptah`)와 SSD는 건드리지 않는다.
 """
-
-import os
 
 import pytest
 
 from ptah import db
 
-TEST_DB = "ptah_test"
-
 
 @pytest.fixture
-def pg(monkeypatch, tmp_path):
-    if not os.environ.get("PTAH_DB_USER"):
-        pytest.skip("계정이 없다: just test-db로 실행한다")
-    if tools := os.environ.get("PTAH_TEST_PG"):  # 컨테이너 없이 돌릴 때만
-        monkeypatch.setattr(db, "PG", tools.split())
-        monkeypatch.setattr(db, "ADMIN", os.environ["PTAH_DB_USER"])
-    with db.connect(TEST_DB) as c:
-        c.execute("DROP SCHEMA public CASCADE")
-        c.execute("CREATE SCHEMA public")
+def pg(tmp_path):
+    """임시 SSD의 맨 위. 이름은 PostgreSQL 때의 시험을 그대로 옮기려고 남겼다."""
     home = tmp_path / "SSD"
     home.mkdir()
     return home
@@ -31,8 +18,8 @@ def pg(monkeypatch, tmp_path):
 
 @pytest.fixture
 def conn(pg):
-    db.prepare(pg, TEST_DB)
-    with db.connect(TEST_DB) as c:
+    db.prepare(pg)
+    with db.connect() as c:
         yield c
 
 
@@ -45,7 +32,9 @@ def stamped(monkeypatch):
 
     def save(conn, song):
         done = real(conn, song)
-        conn.execute("UPDATE track SET verified_at = now() WHERE verified_at IS NULL")
+        conn.execute(
+            f"UPDATE track SET verified_at = {db.NOW} WHERE verified_at IS NULL"
+        )
         return done
 
     monkeypatch.setattr(cli, "ask_judge", lambda: lambda *_: "맞음")

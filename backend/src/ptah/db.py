@@ -1,23 +1,28 @@
-"""DB에 붙고, 표를 최신으로 맞추고, SSD에 백업하고 되살린다."""
+"""DB 파일에 붙고, 표를 최신으로 맞추고, SSD에 백업하고 되살린다.
 
+DB는 맥 안의 SQLite 파일 하나다(`~/Library/Application Support/Ptah/ptah.sqlite3`).
+SSD를 뽑아도 깨지지 않게 SSD에는 두지 않고, SSD에는 백업만 둔다.
+"""
+
+import fcntl
 import hashlib
 import os
-import subprocess
+import sqlite3
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
-
-import psycopg
+from typing import Literal, Self
 
 from .home import OWN
 
-DB = "ptah"
 KEEP = 10  # SSD에 남기는 백업 수
-# pg_dump는 서버와 같은 판이어야 해서 컨테이너 안의 것을 쓴다(compose.yaml)
-PG = ["docker", "exec", "-i", "ptah-postgres"]
-ADMIN = "postgres"
+SUFFIX = ".sqlite3"
+DEFAULT = Path.home() / "Library" / "Application Support" / "Ptah" / f"ptah{SUFFIX}"
+WAIT_MS = 10_000  # 다른 프로세스가 쓰는 중이면 이만큼 기다린다
+NOW = "strftime('%Y-%m-%d %H:%M:%f', 'now')"  # 지금(UTC). 시각은 이 모양의 글로 둔다
 
 
 class DbProblem(Exception):
@@ -28,157 +33,256 @@ class Busy(Exception):
     """다른 곳에서 곡을 바꾸는 일이 돌고 있다."""
 
 
-_TURN = 7_268_265  # 곡을 바꾸는 일의 차례표. 명령줄과 화면 서버가 함께 쓴다
+def path() -> Path:
+    """쓰는 DB 파일. 시험은 `PTAH_DB`로 임시 파일을 준다."""
+    return Path(os.environ.get("PTAH_DB") or DEFAULT)
 
 
-def take_turn(what: str) -> psycopg.Connection:
-    """곡을 바꾸는 일의 차례를 잡는다. 돌려받은 연결을 닫으면 차례를 놓는다.
-
-    프로세스가 달라도 막도록 PostgreSQL advisory lock을 쓴다.
-    프로세스가 죽으면 연결과 함께 풀린다.
-    """
-    conn = connect()
-    if conn.execute("SELECT pg_try_advisory_lock(%s)", (_TURN,)).fetchone() == (True,):
-        # application_name은 ASCII만 그대로 남아서 한국어 이름을 16진수로 적는다
-        name = "ptah:" + what.encode()[:28].hex()
-        conn.execute("SELECT set_config('application_name', %s, false)", (name,))
-        return conn
-    row = conn.execute(
-        "SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a USING (pid)"
-        " WHERE l.locktype = 'advisory' AND l.objid = %s AND l.granted"
-        " AND l.database ="
-        " (SELECT oid FROM pg_database WHERE datname = current_database())",
-        (_TURN,),
-    ).fetchone()
-    conn.close()
-    holder = _holder(row[0] if row else "")
-    raise Busy(f"{holder}이 아직 돌고 있습니다. 끝난 뒤 다시 하세요")
+# ── 연결: DB에 쓰는 문은 이것 하나다
 
 
-def _holder(name: str) -> str:
+def _nfc(text: object) -> bool:
+    return not isinstance(text, str) or unicodedata.is_normalized("NFC", text)
+
+
+def _lower(text: str | None) -> str | None:
+    return text.lower() if isinstance(text, str) else text
+
+
+def _sha256(data: object) -> bytes | None:
+    return hashlib.sha256(data).digest() if isinstance(data, bytes) else None
+
+
+class Conn(sqlite3.Connection):
+    """ptah의 연결. with가 끝나면 닫힌다."""
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """한 묶음으로 쓴다. 실패하면 모두 되돌린다. 안에서 또 부르면 저장점이다."""
+        if self.in_transaction:
+            name = f"p{os.urandom(4).hex()}"
+            self.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self.execute(f"ROLLBACK TO {name}")
+                self.execute(f"RELEASE {name}")
+                raise
+            self.execute(f"RELEASE {name}")
+            return
+        self.execute("BEGIN IMMEDIATE")  # 쓰는 쪽은 처음부터 하나만
+        try:
+            yield
+        except BaseException:
+            self.execute("ROLLBACK")
+            raise
+        self.execute("COMMIT")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> Literal[False]:
+        self.close()
+        return False
+
+
+def _open(file: Path, *, read_only: bool = False) -> Conn:
+    """함수와 외래 키 검사를 켠 연결. 표의 검사가 nfc 같은 함수를 부른다."""
+    uri = f"{file.resolve().as_uri()}?mode={'ro' if read_only else 'rwc'}"
+    conn = sqlite3.connect(
+        uri, uri=True, autocommit=True, factory=Conn, timeout=WAIT_MS / 1000
+    )
+    conn.create_function("nfc", 1, _nfc, deterministic=True)
+    conn.create_function("ptah_lower", 1, _lower, deterministic=True)
+    conn.create_function("sha256", 1, _sha256, deterministic=True)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(f"PRAGMA busy_timeout = {WAIT_MS}")
+    return conn
+
+
+def connect(file: Path | None = None) -> Conn:
+    """DB에 붙는다. 없는 DB를 새로 만들지 않는다. 처음 만드는 일은 `prepare`가 한다."""
+    file = file or path()
+    if not file.is_file():
+        raise DbProblem(f"DB가 없습니다. just ptah up을 먼저 하세요: {file}")
     try:
-        return bytes.fromhex(name.removeprefix("ptah:")).decode()
-    except ValueError:  # 잘린 글자, 다른 프로그램
-        return "다른 작업"
+        conn = _open(file)
+        conn.execute("PRAGMA journal_mode = WAL")  # 읽는 화면이 쓰는 명령을 막지 않는다
+    except sqlite3.Error as e:
+        raise DbProblem(f"DB를 열지 못했습니다: {e}") from e
+    return conn
+
+
+# ── 차례: 곡을 바꾸는 일은 명령줄과 화면 서버를 통틀어 한 번에 하나
+
+
+class Turn:
+    """잡은 차례. close로 놓는다. 프로세스가 죽으면 맥이 파일 잠금을 푼다."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+
+    def close(self) -> None:
+        """차례를 놓는다. 두 번 불러도 된다."""
+        if self._fd is not None:
+            os.close(self._fd)  # 닫으면 flock이 풀린다
+            self._fd = None
+
+
+def take_turn(what: str) -> Turn:
+    """곡을 바꾸는 일의 차례를 잡는다. 이미 누가 잡았으면 Busy.
+
+    DB 옆의 잠금 파일에 flock을 건다. 같은 프로세스 안에서도 다시 열면 막힌다.
+    """
+    lock = path().with_suffix(".turn")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = os.pread(fd, 200, 0).decode(errors="replace").strip() or "다른 작업"
+        os.close(fd)
+        raise Busy(f"{holder}이 아직 돌고 있습니다. 끝난 뒤 다시 하세요") from None
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, what.encode(), 0)
+    return Turn(fd)
 
 
 @contextmanager
 def one_at_a_time(what: str) -> Iterator[None]:
     """`take_turn`을 with로 쓴다. 명령줄의 add, lyrics, mp3, run, keep이 쓴다."""
-    conn = take_turn(what)
+    turn = take_turn(what)
     try:
         yield
     finally:
-        conn.close()
+        turn.close()
 
 
-def connect(dbname: str = DB) -> psycopg.Connection:
-    """계정은 `just secret run`이 환경 변수로 넘긴다."""
-    try:
-        user, password = os.environ["PTAH_DB_USER"], os.environ["PTAH_DB_PASSWORD"]
-    except KeyError as e:
-        raise DbProblem(f"{e.args[0]}이 없습니다. just ptah로 실행하세요") from None
-    try:
-        return psycopg.connect(
-            host="127.0.0.1",
-            port=int(os.environ.get("PTAH_DB_PORT", "5433")),
-            dbname=dbname,
-            user=user,
-            password=password,
-            autocommit=True,
-        )
-    except psycopg.OperationalError as e:
-        raise DbProblem(f"DB에 연결하지 못했습니다. just up을 먼저 하세요: {e}") from e
-
-
-def _run(args: list[str], what: str, **files: object) -> bytes:
-    done = subprocess.run(
-        [*PG, *args],
-        stdin=files.get("stdin", subprocess.DEVNULL),  # type: ignore[arg-type]
-        stdout=files.get("stdout", subprocess.PIPE),  # type: ignore[arg-type]
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if done.returncode:
-        raise DbProblem(f"{what} 실패: {done.stderr.decode(errors='replace').strip()}")
-    return done.stdout or b""
+# ── 백업과 되살리기
 
 
 def backups(home: Path) -> list[Path]:
-    """오래된 것부터 백업 파일."""
-    return sorted((home / OWN / "backup").glob("ptah-*.dump"))
+    """오래된 것부터 백업 파일. PostgreSQL 때의 .dump는 세지 않는다."""
+    return sorted((home / OWN / "backup").glob(f"ptah-*{SUFFIX}"))
 
 
-def _mark(path: Path) -> str:
-    """파일 지문. pg_restore는 끝이 조금 잘린 파일을 오류 없이 읽는다."""
-    with path.open("rb") as f:
+def _mark(file: Path) -> str:
+    """파일 지문. 끝이 잘린 파일을 알아본다."""
+    with file.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()[:16]
 
 
-def backup(home: Path, dbname: str = DB) -> Path:
-    """백업을 쓰고, 끝까지 읽히는지 본 뒤에 지문을 붙인 이름을 준다."""
+def check_file(file: Path) -> None:
+    """끝까지 읽히고 표의 규칙과 외래 키가 모두 맞는지 본다."""
+    try:
+        with _open(file, read_only=True) as conn:
+            result = conn.execute("PRAGMA integrity_check").fetchall()
+            orphans = conn.execute("PRAGMA foreign_key_check").fetchall()
+    except sqlite3.Error as e:
+        raise DbProblem(f"DB 파일을 읽지 못했습니다: {e}") from e
+    if result != [("ok",)] or orphans:
+        raise DbProblem(f"DB 파일이 맞지 않습니다: {result[:3]} {orphans[:3]}")
+
+
+def _sync(file: Path) -> None:
+    fd = os.open(file, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _copy(src: sqlite3.Connection, target: Path) -> None:
+    """SQLite의 온라인 백업으로 파일 하나에 옮겨 쓴다. 쓰는 중이어도 된다."""
+    dst = sqlite3.connect(target)
+    try:
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode = DELETE")  # -wal 없이 파일 하나로 끝나게
+    finally:
+        dst.close()
+    _sync(target)
+
+
+def backup(home: Path, file: Path | None = None) -> Path:
+    """DB를 SSD에 백업하고, 백업을 열어 검사한 뒤에 지문을 붙인 이름을 준다."""
     folder = home / OWN / "backup"
     folder.mkdir(parents=True, exist_ok=True)
     part = folder / f"ptah-{datetime.now():%Y%m%d-%H%M%S-%f}.part"
     try:
-        with part.open("wb") as out:
-            _run(["pg_dump", "-U", ADMIN, "-Fc", dbname], "백업", stdout=out)
-            out.flush()
-            os.fsync(out.fileno())
-        with part.open("rb") as written:
-            # 목차만이 아니라 내용까지 끝까지 풀어 본다
-            _run(["pg_restore", "-f", "/dev/null"], "백업 확인", stdin=written)
-        path = part.with_name(f"{part.stem}-{_mark(part)}.dump")
-        part.replace(path)
+        with connect(file) as src:
+            try:
+                _copy(src, part)
+            except sqlite3.Error as e:
+                raise DbProblem(f"백업 실패: {e}") from e
+        try:
+            check_file(part)
+        except DbProblem as e:
+            raise DbProblem(f"백업 확인 실패: {e}") from e
+        done = part.with_name(f"{part.stem}-{_mark(part)}{SUFFIX}")
+        part.replace(done)
     finally:
         part.unlink(missing_ok=True)
     for old in backups(home)[:-KEEP]:
         old.unlink()
-    return path
+    return done
 
 
-def _restore(path: Path, dbname: str) -> None:
-    if not path.stem.endswith(_mark(path)):
-        raise DbProblem(f"백업이 깨졌습니다. 치우면 그 앞의 백업을 씁니다: {path}")
-    owner = os.environ["PTAH_DB_USER"]
-    args = ["pg_restore", "-U", ADMIN, "-d", dbname, "--no-owner", f"--role={owner}"]
-    args += ["--single-transaction", "--exit-on-error"]
-    with path.open("rb") as dump:
-        _run(args, f"되살리기({path.name})", stdin=dump)
+def restore(source: Path, target: Path) -> None:
+    """백업을 검사한 뒤 옆의 새 파일로 옮겨 쓰고, 다 되면 제자리에 놓는다."""
+    if not source.stem.endswith(_mark(source)):
+        raise DbProblem(f"백업이 깨졌습니다. 치우면 그 앞의 백업을 씁니다: {source}")
+    check_file(source)
+    part = target.with_name(target.name + ".part")
+    try:
+        with _open(source, read_only=True) as src:
+            _copy(src, part)
+        check_file(part)
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
 
 
-def _migrate(conn: psycopg.Connection) -> list[str]:
-    """아직 적용하지 않은 `schema/NNNN_*.sql`을 번호 순서로 적용한다."""
-    conn.execute("CREATE TABLE IF NOT EXISTS applied (name text PRIMARY KEY)")
+def _migrate(conn: Conn) -> list[str]:
+    """아직 적용하지 않은 `schema/NNNN_*.sql`을 번호 순서로 하나씩 묶어 적용한다."""
+    conn.execute("CREATE TABLE IF NOT EXISTS applied (name TEXT PRIMARY KEY) STRICT")
     done = {name for (name,) in conn.execute("SELECT name FROM applied").fetchall()}
     new = []
     for sql in sorted(files("ptah").joinpath("schema").iterdir(), key=lambda p: p.name):
         number = sql.name.partition("_")[0]
         if number in done or not sql.name.endswith(".sql"):
             continue
-        with conn.transaction():
-            conn.execute(sql.read_bytes())
-            conn.execute("INSERT INTO applied VALUES (%s)", (number,))
+        script = sql.read_text(encoding="utf-8")
+        try:
+            conn.executescript(
+                f"BEGIN IMMEDIATE;\n{script}\n;\n"
+                f"INSERT INTO applied VALUES ('{number}');\nCOMMIT;"
+            )
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         new.append(number)
     return new
 
 
-def prepare(home: Path | None, dbname: str = DB) -> str:
-    """빈 DB면 가장 새 백업에서 되살리고, 표를 최신으로 맞춘다.
+def prepare(home: Path | None, file: Path | None = None) -> str:
+    """DB가 없으면 가장 새 백업에서 되살리고, 표를 최신으로 맞춘다.
 
-    빈 DB인데 SSD가 없으면 멈춘다. 백업이 있는 줄 모르고 새로 시작하지 않는다.
+    DB가 없는데 SSD도 없으면 멈춘다. 백업이 있는 줄 모르고 새로 시작하지 않는다.
     """
+    file = file or path()
     did = "그대로"
-    with connect(dbname) as conn:
-        row = conn.execute("SELECT to_regclass('applied') IS NULL").fetchone()
-        if row and row[0]:
-            if home is None:
-                raise DbProblem("DB가 비어 있습니다. 백업이 있는 SSD를 꽂으세요")
-            if dumps := backups(home):
-                _restore(dumps[-1], dbname)
-                did = f"{dumps[-1].name}에서 되살림"
-            else:
-                did = "새로 만듦"
+    if not file.is_file():
+        if home is None:
+            raise DbProblem("DB가 없습니다. 백업이 있는 SSD를 꽂으세요")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if dumps := backups(home):
+            restore(dumps[-1], file)
+            did = f"{dumps[-1].name}에서 되살림"
+        else:
+            _open(file).close()
+            did = "새로 만듦"
+    with connect(file) as conn:
         if new := _migrate(conn):
             did += f", 표 적용 {' '.join(new)}"
     return did

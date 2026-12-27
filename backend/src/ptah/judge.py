@@ -8,8 +8,7 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-import psycopg
-
+from .db import Conn
 from .layout import space
 
 JUDGE_VERSION = 1  # 지시문을 바꾸면 1 올린다
@@ -75,12 +74,12 @@ ORDER BY t.track_id, e.line_no, e.before
 """
 
 
-def judge_all(conn: psycopg.Connection, judge: Judge) -> Iterator[Judged]:
+def judge_all(conn: Conn, judge: Judge) -> Iterator[Judged]:
     """아직 판정하지 않은 말을 하나씩 판정한다. 멈추면 남은 것부터 이어 한다."""
     keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
     for track_id, name, no, before, after in conn.execute(_WAITING).fetchall():
         row = conn.execute(
-            "SELECT lyrics FROM track WHERE track_id = %s", (track_id,)
+            "SELECT lyrics FROM track WHERE track_id = ?", (track_id,)
         ).fetchone()
         lines = row[0].split("\n") if row else []
         if no > len(lines):
@@ -97,12 +96,12 @@ def judge_all(conn: psycopg.Connection, judge: Judge) -> Iterator[Judged]:
         with conn.transaction():
             if not applied:
                 conn.execute(
-                    "UPDATE track SET lyrics = %s WHERE track_id = %s",
+                    "UPDATE track SET lyrics = ? WHERE track_id = ?",
                     ("\n".join(lines), track_id),
                 )
             conn.execute(
-                "UPDATE lyrics_edit SET verdict = %s, applied = %s WHERE track_id = %s"
-                " AND line_no = %s AND before = %s AND after = %s AND applied",
+                "UPDATE lyrics_edit SET verdict = ?, applied = ? WHERE track_id = ?"
+                " AND line_no = ? AND before = ? AND after = ? AND applied",
                 (answer, applied, track_id, no, before, after),
             )
         yield Judged(name, before, after, answer)

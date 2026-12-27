@@ -12,17 +12,12 @@ from fastapi.testclient import TestClient
 
 from ptah import api, cli, db
 
-T = "ptah_test"
 BASE = "http://127.0.0.1:8433"
 
 
 @pytest.fixture
 def ssd(pg, monkeypatch):
-    """서버가 시험 DB와 임시 SSD를 쓰게 한다."""
-    real = db.connect
-    monkeypatch.setattr(db, "connect", lambda dbname=T: real(T))
-    monkeypatch.setattr(db.backup, "__defaults__", (T,))
-    monkeypatch.setattr(db.prepare, "__defaults__", (T,))
+    """서버가 시험 DB(conftest의 PTAH_DB)와 임시 SSD를 쓰게 한다."""
     monkeypatch.setenv("PTAH_HOME", str(pg))
     db.prepare(pg)
     return pg

@@ -1,7 +1,10 @@
-"""백업, 되살리기, 표 갱신 시험. 맥을 포맷한 상황을 흉내 낸다."""
+"""백업, 되살리기, 표 갱신, 차례 시험. 맥을 포맷한 상황을 흉내 낸다."""
 
 import os
 import shutil
+import sqlite3
+import subprocess
+import sys
 
 import pytest
 from fakes import JPEG
@@ -9,16 +12,13 @@ from fakes import JPEG
 from ptah import cli, db, register
 from ptah.inbox import read_inbox
 
-T = "ptah_test"
-
-
 pytestmark = pytest.mark.usefixtures("stamped")
 
 
 def wipe():
-    with db.connect(T) as c:
-        c.execute("DROP SCHEMA public CASCADE")
-        c.execute("CREATE SCHEMA public")
+    """새 맥: DB 파일이 없다."""
+    for tail in ("", "-wal", "-shm"):
+        db.path().with_name(db.path().name + tail).unlink(missing_ok=True)
 
 
 def everything(c):
@@ -29,17 +29,17 @@ def everything(c):
 
 
 def test_format_and_restore(pg, box):
-    assert db.prepare(pg, T).startswith("새로 만듦")
+    assert db.prepare(pg).startswith("새로 만듦")
     box()
     root = box("노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2")
-    with db.connect(T) as c:
+    with db.connect() as c:
         for song in read_inbox(root).songs:
             register.save(c, song)
         before = everything(c)
-    path = db.backup(pg, T)
+    path = db.backup(pg)
     wipe()
-    assert db.prepare(pg, T) == f"{path.name}에서 되살림"
-    with db.connect(T) as c:
+    assert db.prepare(pg) == f"{path.name}에서 되살림"
+    with db.connect() as c:
         assert everything(c) == before and len(before) == 2
         # 되살린 DB에 이어서 넣을 수 있다
         more = box("노래3/다//앨범3///3:00", "다-노래3", 180, "노래3", "앨범3")
@@ -50,100 +50,182 @@ def test_format_and_restore(pg, box):
         ]
 
 
+def test_new_mac_restores_from_the_ssd(pg, conn, box):
+    """DB가 없는 새 맥은 SSD의 마지막 백업에서 되살린다(사용자 지시)."""
+    register.save(conn, read_inbox(box()).songs[0])
+    conn.execute(f"UPDATE track SET verified_at = {db.NOW}")
+    db.backup(pg)
+    conn.close()
+    shutil.rmtree(db.path().parent)  # 맥 안의 Application Support/Ptah가 통째로 없다
+    assert "되살림" in db.prepare(pg)
+    with db.connect() as c:
+        assert c.execute("SELECT count(*) FROM track WHERE verified_at IS NOT NULL")
+        assert c.execute("SELECT title FROM track").fetchall() == [("가끔",)]
+
+
 def test_empty_db_without_ssd_stops(pg):
     with pytest.raises(db.DbProblem, match="SSD"):
-        db.prepare(None, T)
+        db.prepare(None)
+    assert not db.path().exists()  # 새로 만들지 않는다
 
 
 def test_ready_db_does_not_need_ssd(pg):
-    db.prepare(pg, T)
-    assert db.prepare(None, T) == "그대로"
+    db.prepare(pg)
+    assert db.prepare(None) == "그대로"
+
+
+def test_missing_db_is_not_made_by_connecting(pg):
+    with pytest.raises(db.DbProblem, match="DB가 없습니다"):
+        db.connect()
+    assert not db.path().exists()
 
 
 def test_newest_backup_wins(pg, box, conn):
-    db.backup(pg, T)
+    db.backup(pg)
     register.save(conn, read_inbox(box()).songs[0])
-    db.backup(pg, T)
+    db.backup(pg)
     conn.close()
     wipe()
-    db.prepare(pg, T)
-    with db.connect(T) as c:
+    db.prepare(pg)
+    with db.connect() as c:
         assert len(everything(c)) == 1
 
 
 @pytest.mark.parametrize("cut", [0.5, 0.999])
 def test_broken_backup_changes_nothing(pg, box, conn, cut):
     register.save(conn, read_inbox(box(image=JPEG + os.urandom(200_000))).songs[0])
-    good = db.backup(pg, T)
+    good = db.backup(pg)
     conn.close()
     broken = good.with_name(good.name.replace("ptah-2", "ptah-9"))
     whole = good.read_bytes()
     broken.write_bytes(whole[: int(len(whole) * cut)])
     wipe()
     with pytest.raises(db.DbProblem, match="깨졌습니다"):
-        db.prepare(pg, T)
+        db.prepare(pg)
+    assert not db.path().exists()  # 반쯤 되살린 파일을 남기지 않는다
     broken.unlink()
-    assert "되살림" in db.prepare(pg, T)
+    assert "되살림" in db.prepare(pg)
 
 
-def test_unreadable_backup_is_not_kept(pg, conn, monkeypatch):
-    real = db._run
+def test_backup_with_right_mark_but_bad_pages_is_refused(pg, conn, box):
+    """지문까지 다시 맞춘 파일도 열어 검사해서 거부한다."""
+    register.save(conn, read_inbox(box(image=JPEG + os.urandom(50_000))).songs[0])
+    good = db.backup(pg)
+    conn.close()
+    data = bytearray(good.read_bytes())
+    data[len(data) // 2 : len(data) // 2 + 4096] = os.urandom(4096)
+    bad = good.with_name("ptah-99990101-000000-000000.part")
+    bad.write_bytes(data)
+    named = bad.with_name(f"{bad.stem}-{db._mark(bad)}{db.SUFFIX}")
+    bad.rename(named)
+    wipe()
+    with pytest.raises(db.DbProblem):
+        db.prepare(pg)
+    assert not db.path().exists()
 
-    def torn(args, what, **files):
-        done = real(args, what, **files)
-        if args[0] == "pg_dump":
-            files["stdout"].truncate(files["stdout"].tell() // 2)
-        return done
 
-    monkeypatch.setattr(db, "_run", torn)
+def test_backup_is_checked_before_it_is_kept(pg, conn, monkeypatch):
+    def torn(src, target):
+        target.write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
+
+    monkeypatch.setattr(db, "_copy", torn)
     with pytest.raises(db.DbProblem, match="백업 확인"):
-        db.backup(pg, T)
+        db.backup(pg)
     assert list((pg / "ptah" / "backup").iterdir()) == []
 
 
+def test_backup_while_writing_is_whole(pg, conn, box):
+    """쓰는 중에 백업해도 온라인 백업이라 반만 담기지 않는다."""
+    register.save(conn, read_inbox(box()).songs[0])
+    with conn.transaction():
+        conn.execute("INSERT INTO lyrics_keep VALUES ('쓰는 중')")
+        path = db.backup(pg)  # 다른 연결로 읽는다. 끝나지 않은 쓰기는 담지 않는다
+    with db._open(path, read_only=True) as c:
+        assert c.execute("SELECT count(*) FROM lyrics_keep").fetchone() == (0,)
+        assert c.execute("SELECT count(*) FROM track").fetchone() == (1,)
+
+
 def test_failed_backup_leaves_no_file(pg):
-    with pytest.raises(db.DbProblem, match="백업"):
-        db.backup(pg, "없는_db")
+    with pytest.raises(db.DbProblem):
+        db.backup(pg)  # DB가 없다
     assert list((pg / "ptah" / "backup").iterdir()) == []
 
 
 def test_only_recent_backups_are_kept(pg, conn, monkeypatch):
     monkeypatch.setattr(db, "KEEP", 2)
-    names = [db.backup(pg, T).name for _ in range(4)]
+    old_dump = pg / "ptah" / "backup" / "ptah-20261227-210559-0-abc.dump"
+    old_dump.parent.mkdir(parents=True, exist_ok=True)
+    old_dump.write_bytes(b"pg")
+    names = [db.backup(pg).name for _ in range(4)]
     assert [p.name for p in db.backups(pg)] == names[-2:]
+    assert old_dump.exists()  # PostgreSQL 때의 마지막 백업은 지우지 않는다
 
 
 def test_new_schema_file_applies_after_restore(pg, conn, monkeypatch, tmp_path):
-    db.backup(pg, T)
+    db.backup(pg)
     conn.close()
     wipe()
     folder = tmp_path / "pkg" / "schema"
-    folder.mkdir(parents=True)
-    (folder / "9999_x.sql").write_text("CREATE TABLE later (x int)")
+    shutil.copytree(db.files("ptah").joinpath("schema"), folder)  # type: ignore[arg-type]
+    (folder / "9999_x.sql").write_text("CREATE TABLE later (x INTEGER) STRICT;")
     monkeypatch.setattr(db, "files", lambda _: folder.parent)
-    assert db.prepare(pg, T).endswith("표 적용 9999")
-    assert db.prepare(pg, T) == "그대로"
+    assert db.prepare(pg).endswith("표 적용 9999")
+    assert db.prepare(pg) == "그대로"
 
 
 def test_half_applied_schema_is_undone(pg, conn, monkeypatch, tmp_path):
     folder = tmp_path / "pkg" / "schema"
-    folder.mkdir(parents=True)
+    shutil.copytree(db.files("ptah").joinpath("schema"), folder)  # type: ignore[arg-type]
     (folder / "9999_x.sql").write_text(
-        "CREATE TABLE later (x int); INSERT INTO applied VALUES ('9999')"
+        "CREATE TABLE later (x INTEGER) STRICT; INSERT INTO applied VALUES ('0001');"
     )
     monkeypatch.setattr(db, "files", lambda _: folder.parent)
-    with pytest.raises(Exception, match="duplicate"):
-        db.prepare(pg, T)
-    assert conn.execute("SELECT to_regclass('later')").fetchone() == (None,)
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        db.prepare(pg)
+    found = conn.execute("SELECT name FROM sqlite_schema WHERE name = 'later'")
+    assert found.fetchall() == []
+    assert not conn.in_transaction
+
+
+def test_other_tools_cannot_write_without_the_checks(pg, conn, box):
+    """함수를 등록하지 않은 연결(다른 도구)은 이름 칸을 쓰지 못한다."""
+    register.save(conn, read_inbox(box()).songs[0])
+    with sqlite3.connect(db.path()) as other:
+        with pytest.raises(sqlite3.OperationalError, match="unknown function"):
+            other.execute("UPDATE track SET title = '다른 곡'")
+        assert other.execute("SELECT title FROM track").fetchall() == [("가끔",)]
+
+
+# ── 차례
+
+
+def test_turn_is_released_when_the_process_dies(pg, tmp_path):
+    """명령줄이 죽으면 차례가 풀린다(사용자 지시)."""
+    child = (
+        "import os, sys, time\n"
+        "from ptah import db\n"
+        "db.take_turn('명령줄의 lyrics')\n"
+        "print('잡음', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", child], stdout=subprocess.PIPE, text=True
+    ) as run:
+        assert run.stdout is not None
+        assert run.stdout.readline() == "잡음\n"
+        with pytest.raises(db.Busy, match="명령줄의 lyrics"):
+            db.take_turn("화면의 lyrics")
+        run.kill()
+        run.wait()
+    db.take_turn("화면의 lyrics").close()
+
+
+# ── 명령줄
 
 
 @pytest.fixture
 def ssd(pg, monkeypatch):
     """명령줄이 시험 DB와 임시 SSD를 쓰게 한다."""
-    real = db.connect
-    monkeypatch.setattr(db, "connect", lambda dbname=T: real(T))
-    monkeypatch.setattr(db.backup, "__defaults__", (T,))
-    monkeypatch.setattr(db.prepare, "__defaults__", (T,))
     monkeypatch.setenv("PTAH_HOME", str(pg))
     return pg
 

@@ -2,13 +2,12 @@
 
 import argparse
 import io
+import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
-
-import psycopg
 
 from . import db, golden
 from .finish import finish_all, strangers
@@ -66,11 +65,10 @@ def _add(folder: Path | None, write: bool, say: Say = print) -> int:
         for song in report.songs:
             try:
                 done[save(conn, song)] += 1
-            except psycopg.errors.IntegrityError as e:
+            except sqlite3.IntegrityError as e:
                 done["실패"] += 1
-                why = e.diag.constraint_name or e
                 name = f"{song.entry.artist} - {song.entry.title}"
-                say(f"✕ {name}: DB가 거부했습니다. {why}")
+                say(f"✕ {name}: DB가 거부했습니다. {e}")
     counts = ", ".join(
         f"{k} {done[k]}" for k in ("새로 넣음", "고침", "그대로", "실패")
     )
@@ -80,7 +78,7 @@ def _add(folder: Path | None, write: bool, say: Say = print) -> int:
     return 1 if done["실패"] or report.problems else 0
 
 
-def _unjudged(conn: psycopg.Connection) -> int:
+def _unjudged(conn: db.Conn) -> int:
     row = conn.execute(
         "SELECT count(*) FROM lyrics_edit WHERE applied AND verdict IS NULL"
     ).fetchone()

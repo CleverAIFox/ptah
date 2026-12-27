@@ -1,6 +1,6 @@
-# 통합 시험: PostgreSQL을 켜고 전체 시험과 포맷 뒤 복구를 돌린다.
+# 통합 시험: DB 파일까지 쓰는 전체 시험과 포맷 뒤 복구를 돌린다.
 # python.yml은 aind 템플릿이 관리하므로 이 파일을 따로 둔다(프로젝트 소유).
-# 계정은 이 작업 안에서만 쓰고 사라지는 가짜 값이다. 키체인의 값은 쓰지 않는다.
+# DB는 SQLite 파일 하나라 켜 둘 서버도, 계정도 없다. 시험은 임시 폴더의 파일만 쓴다.
 # 필수 검사: .github/ruleset-integration.json(PROJECT.md 「통합 시험」).
 name: integration
 on:
@@ -17,21 +17,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: 이 작업에서만 쓰는 가짜 계정 만들기
-        run: |
-          for name in PTAH_DB_USER PTAH_DB_PASSWORD; do
-            value="ci$(openssl rand -hex 16)"
-            echo "::add-mask::$value"
-            echo "$name=$value" >> "$GITHUB_ENV"
-          done
-      - run: docker compose up -d --wait
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - working-directory: backend
         run: |
           uv sync --locked
+          uv run python -c "import sqlite3; print('SQLite', sqlite3.sqlite_version)"
           uv run pytest
       - run: bash backend/tests/recover.sh
-      - if: failure()
-        run: docker compose logs
-      - if: always()
-        run: docker compose down -v

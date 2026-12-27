@@ -8,13 +8,13 @@ import base64
 import binascii
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import psycopg
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -287,7 +287,9 @@ def create_app(port: int = PORT) -> FastAPI:
                 raise HTTPException(404, "없는 노래예요")
             keys = ("id", "title", "artist", "album", "seconds", "art")
             keys += ("lyrics", "raw", "verified")
-            return dict(zip(keys, row, strict=True))
+            out: dict[str, object] = dict(zip(keys, row, strict=True))
+            out["verified"] = bool(out["verified"])  # SQLite는 참거짓을 0과 1로 준다
+            return out
 
         return guard(read)
 
@@ -296,7 +298,7 @@ def create_app(port: int = PORT) -> FastAPI:
         """앨범아트의 바이트를 그대로 준다. 주소에 지문이 있어 오래 저장해도 된다."""
         with db.connect() as conn:
             row = conn.execute(
-                "SELECT art, art_mime FROM album WHERE album_id = %s", (album_id,)
+                "SELECT art, art_mime FROM album WHERE album_id = ?", (album_id,)
             ).fetchone()
         if row is None:
             raise HTTPException(404, "없는 앨범아트")
@@ -370,11 +372,16 @@ def create_app(port: int = PORT) -> FastAPI:
             with db.connect() as conn:
                 rows = conn.execute(
                     "SELECT line_no, before, after, applied, verdict FROM lyrics_edit"
-                    " WHERE track_id = %s ORDER BY line_no, before",
+                    " WHERE track_id = ? ORDER BY line_no, before",
                     (track_id,),
                 ).fetchall()
             keys = ("line", "before", "after", "applied", "verdict")
-            return [dict(zip(keys, r, strict=True)) for r in rows]
+            out: list[dict[str, object]] = [
+                dict(zip(keys, r, strict=True)) for r in rows
+            ]
+            for one in out:
+                one["applied"] = bool(one["applied"])
+            return out
 
         return guard(read)
 
@@ -445,9 +452,8 @@ def create_app(port: int = PORT) -> FastAPI:
             with db.connect() as conn:
                 try:
                     did = save(conn, song)
-                except psycopg.errors.IntegrityError as e:
-                    why = e.diag.constraint_name or e
-                    raise Problem(f"DB가 거부했습니다. {why}") from e
+                except sqlite3.IntegrityError as e:
+                    raise Problem(f"DB가 거부했습니다. {e}") from e
             backup = db.backup(home).name if did != "그대로" else None
             return {"did": did, "backup": backup}
 
@@ -463,7 +469,7 @@ def create_app(port: int = PORT) -> FastAPI:
             with db.connect() as conn:
                 row = conn.execute(
                     "SELECT a.art FROM track t JOIN album a USING (album_id)"
-                    " WHERE track_id = %s",
+                    " WHERE track_id = ?",
                     (track_id,),
                 ).fetchone()
                 if row is None:
@@ -579,10 +585,10 @@ def create_app(port: int = PORT) -> FastAPI:
     return app
 
 
-_ART = "'/api/art/' || a.album_id || '?v=' || left(encode(a.art_sha256, 'hex'), 12)"
+_ART = "'/api/art/' || a.album_id || '?v=' || substr(lower(hex(a.art_sha256)), 1, 12)"
 
 _STATUS = """
-SELECT count(*), count(DISTINCT album_id), count(DISTINCT lower(artist)),
+SELECT count(*), count(DISTINCT album_id), count(DISTINCT ptah_lower(artist)),
        coalesce(sum(duration_ms) / 1000, 0),
        count(*) FILTER (WHERE verified_at IS NULL),
        count(*) FILTER (WHERE lyrics_made IS NULL)
@@ -592,14 +598,14 @@ FROM track
 _SONGS = f"""
 SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, {_ART}
 FROM track t JOIN album a USING (album_id)
-ORDER BY t.title COLLATE "C", t.track_id
+ORDER BY t.title, t.track_id  -- 글자 값 순서(BINARY)
 """
 
 _SONG = f"""
 SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, {_ART},
        t.lyrics, t.lyrics_raw, t.verified_at IS NOT NULL
 FROM track t JOIN album a USING (album_id)
-WHERE t.track_id = %s
+WHERE t.track_id = ?
 """
 
 _WAITING = f"""
@@ -609,19 +615,20 @@ WHERE t.verified_at IS NULL ORDER BY t.track_id
 """
 
 _UNSURE = """
-SELECT e.before, e.after, split_part(t.lyrics, E'\\n', e.line_no),
-       t.artist || ' · ' || t.title
+SELECT e.before, e.after, t.lyrics, e.line_no, t.artist || ' · ' || t.title
 FROM lyrics_edit e JOIN track t USING (track_id)
 WHERE e.applied AND e.verdict = '모름'
 ORDER BY t.track_id, e.line_no
 """
 
 
-def _unsure_words(conn: psycopg.Connection) -> list[dict[str, str]]:
+def _unsure_words(conn: db.Conn) -> list[dict[str, str]]:
     """판정자가 모른다고 한 말 가운데 골든셋에 답이 없는 것. 같은 짝은 한 번만."""
     known = {(p.before, p.after) for p in golden.read()}
     seen: dict[tuple[str, str], dict[str, str]] = {}
-    for before, after, line, where in conn.execute(_UNSURE).fetchall():
+    for before, after, lyrics, no, where in conn.execute(_UNSURE).fetchall():
+        lines = lyrics.split("\n")
+        line = lines[no - 1] if 0 < no <= len(lines) else ""
         if (before, after) not in known and (before, after) not in seen:
             seen[before, after] = {
                 "before": before,
@@ -632,9 +639,9 @@ def _unsure_words(conn: psycopg.Connection) -> list[dict[str, str]]:
     return list(seen.values())
 
 
-def _source(conn: psycopg.Connection, track_id: int) -> str:
+def _source(conn: db.Conn, track_id: int) -> str:
     row = conn.execute(
-        "SELECT source FROM track WHERE track_id = %s", (track_id,)
+        "SELECT source FROM track WHERE track_id = ?", (track_id,)
     ).fetchone()
     return row[0] if row else "애플"
 

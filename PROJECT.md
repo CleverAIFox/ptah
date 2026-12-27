@@ -20,7 +20,7 @@ ptah의 맥락이다. 에이전트는 [AGENTS.md](AGENTS.md)의 공통 규칙과
 | 편집 | DB 값을 mp3 태그와 파일 이름에 쓰는 일 |
 | 검사 | 완성된 파일을 다시 읽어 DB와 견주는 일 |
 | 확인 도장 | 옮긴 값을 정답과 견줬다는 표시(`track.verified_at`). 없으면 완성하지 않는다 |
-| 판정 | Gemma가 고친 말이 맞는지 다른 회사의 모델이 답하는 것. 맞음, 틀림, 모름 |
+| 판정 | Gemma가 고친 말이 맞는지 다른 회사의 모델이 답하는 것. 맞음, 틀림, 모름. 분명히 틀린 표기를 고친 것은 묻지 않고 규칙으로 둔다 |
 | 골든셋 | 사람이 맞다, 틀리다를 정한 낱말 짝. 규칙이나 모델을 바꿀 때마다 다시 재는 데만 쓴다 |
 | 볼 것 | 프로그램이 혼자 끝내지 못해 사람이 봐야 하는 곡 |
 | 출처 | 곡명, 아티스트, 앨범, 길이를 베껴 온 곳. 기본은 애플, 사용자가 말한 곡만 벅스 |
@@ -32,7 +32,7 @@ ptah의 맥락이다. 에이전트는 [AGENTS.md](AGENTS.md)의 공통 규칙과
           └────────┴────────┴──────┴→ 볼 것
 ```
 
-DB를 바꾼 명령은 끝날 때 SSD에 백업한다. DB가 비어 있으면 `just up`이 백업에서 되살린다.
+DB는 맥 안의 SQLite 파일 하나다(`~/Library/Application Support/Ptah/ptah.sqlite3`, ADR-0009). DB를 바꾼 명령은 끝날 때 SSD의 `ptah/backup`에 백업한다. DB 파일이 없으면 `just up`이 SSD의 마지막 백업에서 되살린다.
 
 ## 구조
 
@@ -48,8 +48,8 @@ DB를 바꾼 명령은 끝날 때 SSD에 백업한다. DB가 비어 있으면 `j
 - `노래raw`의 파일은 읽기만 한다.
 - mp3 길이와 적은 길이의 차이는 1초 미만이어야 한다. 딱 1초도 안 된다.
 - 화면과 명령줄은 같은 함수를 부른다.
-- 시험은 이름이 `_test`로 끝나는 DB만 쓴다. DB 볼륨을 지우는 시험은 CI에서만 돈다.
-- 서버와 DB는 `127.0.0.1`에만 연다.
+- 시험은 임시 폴더의 `ptah_test.sqlite3`만 쓴다(`PTAH_DB`). 진짜 DB의 자리를 쓰지 않는다.
+- 서버는 `127.0.0.1`에만 연다. DB는 파일이라 열 포트가 없다.
 - 화면은 보관함이 첫 화면이다(ADR-0008). `cd frontend && pnpm run build`로 만든 뒤 `just ptah serve`로 연다(`http://127.0.0.1:8433`). 개발 중에는 서버를 `PTAH_DEV_ORIGIN=http://localhost:5173`으로 켜고 `pnpm dev`를 쓴다.
 - 과금되는 서비스와 중국 모델을 쓰지 않는다.
 - 규칙이나 지시문을 바꿔 결과가 달라지면 그 파일의 판 번호를 1 올린다. 전체 곡이 다시 처리된다.
@@ -68,4 +68,4 @@ DB를 바꾼 명령은 끝날 때 SSD에 백업한다. DB가 비어 있으면 `j
 
 ## 통합 시험
 
-`integration` 룰셋(`.github/ruleset-integration.json`)이 필수 검사로 건다. 템플릿이 덮어쓰는 `main` 룰셋과 따로 둔다. 처음 적용은 `gh api -X POST repos/{owner}/{repo}/rulesets --input .github/ruleset-integration.json`이다.
+`integration` 룰셋(`.github/ruleset-integration.json`)이 필수 검사로 건다. 전체 시험과 포맷 뒤 복구(`backend/tests/recover.sh`)를 돌린다. 템플릿이 덮어쓰는 `main` 룰셋과 따로 둔다. 처음 적용은 `gh api -X POST repos/{owner}/{repo}/rulesets --input .github/ruleset-integration.json`이다.
