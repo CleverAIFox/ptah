@@ -7,6 +7,7 @@
 import base64
 import binascii
 import os
+import re
 import subprocess
 import threading
 from collections.abc import Awaitable, Callable
@@ -40,7 +41,10 @@ def _names(port: int) -> tuple[set[str], set[str]]:
     return hosts | {h.removeprefix("http://") for h in DEV_ORIGINS}, origins
 
 
-_VERDICT = ("맞음 ", "틀림 ", "모름 ")
+# cli._lyrics의 줄: "✓ 3/98 가수 - 곡명", "✕ 3/98 가수 - 곡명: 이유",
+# "2/7 맞음  전 → 후  (곡)"
+_SONG_LINE = re.compile(r"[✓✕] (\d+)/(\d+) ")
+_VERDICT_LINE = re.compile(r"(\d+)/(\d+) (?:맞음|틀림|모름) ")
 
 
 @dataclass
@@ -60,14 +64,15 @@ class Job:
     def say(self, line: str) -> None:
         """명령이 내는 한 줄을 모으고 진행을 센다."""
         self.lines.append(line)
+        song = _SONG_LINE.match(line) if self.stage == "lyrics" else None
         if line.startswith("✕ "):
-            self.problems.append(line.removeprefix("✕ "))
-        if self.stage == "lyrics" and line.startswith(_VERDICT):
-            self.stage, self.done, self.total = "judge", 0, None
-        if (self.stage == "lyrics" and line.startswith(("✓ ", "✕ "))) or (
-            self.stage == "judge" and line.startswith(_VERDICT)
-        ):
-            self.done += 1
+            self.problems.append(line[song.end() if song else 2 :])
+        if song:
+            self.done, self.total = int(song[1]), int(song[2])
+        verdict = _VERDICT_LINE.match(line)
+        if verdict and self.stage in ("lyrics", "judge"):
+            self.stage = "judge"
+            self.done, self.total = int(verdict[1]), int(verdict[2])
 
     def begin(self, stage: str, total: int | None = None) -> None:
         """다음 단계로 넘어간다."""
