@@ -13,7 +13,7 @@ from typing import cast
 
 from kiwipiepy import Kiwi, Token
 
-LAYOUT_VERSION = 1  # 아래 값을 바꾸면 1 올린다
+LAYOUT_VERSION = 3  # 아래 값을 바꾸면 1 올린다
 
 MAX_WIDTH = 16  # 넷플릭스 한국어 자막 기준. 영문, 공백, 부호는 0.5자
 MAX_ENGLISH = 21  # 한글이 없는 줄. 넷플릭스 영어 자막 기준 42자
@@ -98,66 +98,171 @@ def _join(line: str) -> str:
     return line
 
 
+# 원본의 띄어쓰기를 믿고, 아래에 정한 경우만 바꾼다(사용자 지시)
+_BOUND = ("J", "E", "XS")  # 앞말에 붙는 조사, 어미, 접사
+_STEM_BEFORE_XS = {"NNG", "NNP", "XR"}  # 사랑 해 → 사랑해. 만개 한(만/개)은 아니다
+_NNB_BEFORE_XS = {"척", "체", "듯", "뻔", "만"}  # 잠든 척 했어 → 척했어
+_NNB = {"수", "거", "것", "줄", "척", "채", "적", "리", "터", "테", "만", "듯", "뻔"}
+_COUNTER = {"번", "잔"}  # 한 번, 한 잔
+_NUMBER = {
+    "한",
+    "두",
+    "세",
+    "네",
+    "몇",
+    "여러",
+    "수십",
+    "수백",
+    "수천",
+}  # 이번은 한 낱말
+_PRONOUN = {"나", "너", "저", "내", "네", "니", "우리", "그대", "당신"}
+_VX_AFTER = {  # 연결 어미 뒤에서 띄우는 보조 용언
+    "지": {"말", "않", "못하"},  # 떠나지 마
+    "고": {"싶", "있", "계시"},  # 보고 싶어
+    "게": {"하", "되"},  # 짓게 해
+    "어야": {"하", "되"},
+    "아야": {"하", "되"},
+    "나": {"보"},  # 늦었나 봐
+    "는가": {"보"},
+    "ᆫ가": {"보"},
+    "ᆯ까": {"보"},
+    "을까": {"보"},
+}
+_NEW_WORD = {"NNG", "NNP", "NP", "NR", "VV", "VA", "MAG", "IC"}  # 새 말의 첫 품사
+_AFTER_NNB = {"VV", "VA", "MAG"}  # 할 수 있어, 것 같아
+
+
+def _tag(token: Token) -> str:
+    return token.tag.split("-")[0]
+
+
+def _bound(token: Token | None) -> bool:
+    return token is not None and (
+        _tag(token).startswith(_BOUND) or _tag(token) == "VCP"
+    )
+
+
+def _at(tokens: list[Token], start: int) -> Token | None:
+    """이 자리에서 시작하는 첫 형태소."""
+    return next((t for t in tokens if t.start == start), None)
+
+
+def _glues(left: str, right: str, alone: Token | None) -> bool:
+    """띄어 쓴 두 어절을 붙일지. 뒤가 조사, 어미, 접사인 것이 확실할 때만."""
+    if not (_HANGUL.match(left[-1]) and _HANGUL.match(right[0])) or not _bound(alone):
+        return False
+    joined = _tokens(left + right)
+    head = _at(joined, len(left))
+    if head is None or not _bound(head):
+        return False
+    # 붙인 뒤에도 앞 어절이 같은 낱말로 읽혀야 한다
+    mine = _tokens(left)
+    if [(t.start, t.form) for t in joined if t.start < len(left)] != [
+        (t.start, t.form) for t in mine
+    ]:
+        return False
+    # 나 기도해왔죠: 대명사 뒤는 뒷말만 따로 읽어도 조사나 어미로 시작할 때만 붙인다
+    if left in _PRONOUN and not any(t.start == 0 and _bound(t) for t in _tokens(right)):
+        return False
+    if _tag(head).startswith("XS"):
+        last = [t for t in joined if t.start < len(left)][-1]
+        return _tag(last) in _STEM_BEFORE_XS or (
+            _tag(last) == "NNB" and last.form in _NNB_BEFORE_XS
+        )
+    return True
+
+
+def _splits(word: str, last: bool = False) -> set[int]:
+    """붙어 있는 한 어절에서 띄울 자리. 정해 둔 경우만, 어절을 따로 분석한다.
+
+    last는 줄의 마지막 어절이다. 줄 끝의 `할게`는 `할 게`(할 것이)보다 어미일 때가 많다.
+    """
+    tokens = _tokens(word)
+    cuts = set()
+    for i, (before, token) in enumerate(pairwise(tokens), 1):
+        at, tag, prev = token.start, _tag(token), _tag(before)
+        if not 0 < at < len(word) or at == before.start:
+            continue
+        if not (_HANGUL.match(word[at - 1]) and _HANGUL.match(word[at])):
+            continue
+        # 관형형 어미가 받침으로 줄었나(할, 잔). 줄지 않았으면(좋은) 글자가 따로 있다
+        shrunk = i >= 2 and tokens[i - 2].start == before.start
+        after = tokens[i + 1] if i + 1 < len(tokens) else None
+        if last and word[at:] in ("게", "게요", "걸", "걸요") and before.form == "ᆯ":
+            continue  # 웃어넘길게
+        if prev == "JKB" and before.form == "에" and token.form == "서":
+            continue  # 뒤에서야: 에서와 구별하지 못한다
+        sure = (
+            # 의존 명사: 할 수, 말할 거야, 가진 것
+            (tag == "NNB" and token.form in _NNB and prev == "ETM")
+            # 한 번, 한 잔
+            or (
+                token.form in _COUNTER
+                and prev in ("MM", "NR")
+                and before.form in _NUMBER
+            )
+            # 다시 한 번
+            or (
+                tag == "MM"
+                and token.form in _NUMBER
+                and prev == "MAG"
+                and after is not None
+                and after.form in _COUNTER
+            )
+            # 할 때: 받침으로 줄어든 ㄹ 뒤의 이름씨. 잔물(잘+ㄴ)처럼 ㄴ은 낱말일 수 있다
+            or (prev == "ETM" and shrunk and before.form == "ᆯ" and tag == "NNG")
+            # 좋은 사람: 줄지 않은 관형형 어미 뒤의 새 말
+            or (prev == "ETM" and not shrunk and tag in _NEW_WORD)
+            # 난 너를: 조사 뒤의 새 말
+            or (prev.startswith("J") and tag in _NEW_WORD)
+            # 보조 용언: 떠나지 마, 보고 싶어, 늦었나 봐
+            or (
+                tag == "VX"
+                and prev in ("EC", "EF")
+                and token.form in _VX_AFTER.get(before.form, ())
+            )
+            # 안 돼
+            or (before.form == "안" and prev == "MAG" and token.form == "되")
+            # 할 수 있어, 것 같아
+            or (prev == "NNB" and before.form in _NNB and tag in _AFTER_NNB)
+            # 바보 같은
+            or (token.form == "같" and tag == "VA" and prev in ("NNG", "NNP", "NP"))
+        )
+        if sure:
+            cuts.add(at)
+    return cuts
+
+
 def space(line: str, keep: Collection[str] = ()) -> str:
     """띄어쓰기를 고친다. 글자는 바꾸지 않는다.
 
-    Kiwi의 답에서 두 가지만 다르게 한다. 둘 다 맞춤법이 허용하는 모양이다.
-    - 이미 띄어 쓴 곳은 뒤가 조사, 어미, 접사일 때만 붙인다.
-    - `안아 줘`처럼 -아/어 뒤의 보조 용언은 앞말이 두 글자까지면 붙이고(안아줘),
-      길면 띄운다(기다려 줘). 한 곡 안에서 늘 같게 하려는 것이다.
+    원본의 띄어쓰기를 믿고 확실할 때만 바꾼다.
+    - 띄어 쓴 곳은 뒤가 조사, 어미, 접사인 것이 확실할 때만 붙인다(너 를 → 너를).
+    - 붙은 말은 정해 둔 경우만 띄운다. 의존 명사, 보조 용언, 안 돼, 조사나 관형형
+      뒤에서 새 말이 시작될 때다. 어미, 조사, 합성어는 쪼개지 않는다.
     """
     if not _HANGUL.search(line):
         return line
     line = _join(line)
-    guess = cast("str", _kiwi().space(line))
-    letters = re.sub(r"\s", "", line)
-    if re.sub(r"\s", "", guess) != letters:
-        return line
-    mine, cuts = _cuts(line), _cuts(guess)
-    # 띄어 쓴 글로 다시 분석해야 자리와 품사가 맞는다
-    places = [m.start() for m in re.finditer(r"\S", guess)]
-    index = {place: n for n, place in enumerate(places)}
-    tokens = _tokens(guess)
-    starts = {index[t.start]: t for t in reversed(tokens) if t.start in index}
-    for at in mine - cuts:
-        token = starts.get(at)
-        glued = token is None or token.tag[0] in "JE" or token.tag[:2] == "XS"
-        if not glued:
-            cuts.add(at)
-    for before, token in pairwise(tokens):
-        at = index.get(token.start)
-        if at is None or token.tag.split("-")[0] != "VX":
-            continue
-        if before.tag != "EC":
-            cuts.add(at)
-        elif before.form not in ("어", "아"):
-            if before.form[-1:] != "어" or before.form == "어야":
-                cuts.add(at)
-        elif token.form == "있":
-            cuts.add(at)  # 서 있을게
-        elif token.form not in ("지", "하"):
-            head = max((c for c in cuts if c < at), default=0)
-            stem = letters[head:at]
-            (cuts.discard if len(stem) <= 2 else cuts.add)(at)
-    out = "".join(ch + " " * (n in cuts) for n, ch in enumerate(letters, 1))
-    # 부호와 영어 둘레의 공백은 사람이 쓴 대로 둔다
-    out = _keep_marks(line, out.strip())
-    out = _join(out)
+    alone = _tokens(line)
+    words: list[str] = []
+    at = 0
+    for word in line.split(" "):
+        start = line.index(word, at) if word else at
+        at = start + len(word)
+        if words and word and _glues(words[-1], word, _at(alone, start)):
+            words[-1] += word
+        else:
+            words.append(word)
+    out = []
+    for n, word in enumerate(words, 1):
+        cuts = _splits(word, n == len(words)) if _HANGUL.search(word) else set()
+        out.append("".join(ch + " " * (n in cuts) for n, ch in enumerate(word, 1)))
+    text = _join(" ".join(out))
     for word in keep:  # 사람이 정한 말은 그 모양으로 둔다
         if bare := re.sub(r"\s", "", word):
-            out = re.sub(r"\s*".join(map(re.escape, bare)), lambda _, w=word: w, out)
-    return out
-
-
-def _keep_marks(line: str, fixed: str) -> str:
-    """한글 사이가 아닌 공백은 원래대로."""
-    mine, cuts = _cuts(line), _cuts(fixed)
-    letters = re.sub(r"\s", "", line)
-    for at in range(1, len(letters)):
-        both = _HANGUL.match(letters[at - 1]) and _HANGUL.match(letters[at])
-        if not both:
-            (cuts.add if at in mine else cuts.discard)(at)
-    return "".join(ch + " " * (n in cuts) for n, ch in enumerate(letters, 1)).strip()
+            text = re.sub(r"\s*".join(map(re.escape, bare)), lambda _, w=word: w, text)
+    return text
 
 
 def _awkward(words: list[str]) -> list[float]:

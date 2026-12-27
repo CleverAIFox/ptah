@@ -149,9 +149,69 @@ def test_changes_are_grouped_across_songs(conn, box):
     assert "만난 게" in found[0].where
 
 
-def test_new_layout_rule_redoes_every_song(conn, box, monkeypatch):
-    register.save(conn, read_inbox(box(words="너를 만난 게")).songs[0])
-    list(register.polish_all(conn, spelling(), "m"))
-    assert list(register.polish_all(conn, spelling(), "m")) == []
+def never(prompt, text):
+    raise AssertionError("띄어쓰기 규칙만 바뀌면 모델을 부르지 않는다")
+
+
+def test_new_layout_rule_redoes_every_song_without_the_model(conn, box, monkeypatch):
+    """띄어쓰기와 줄은 원본과 이미 고친 글자로 다시 만든다(사용자 지시)."""
+    register.save(
+        conn,
+        read_inbox(
+            box(words="오늘은 웬지 좋아 너와 함께\n널 볼때마다 생각이 나")
+        ).songs[0],
+    )
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    assert register.relayout_all(conn, "m") == 0  # 규칙이 같으면 할 일이 없다
     monkeypatch.setattr(register, "LAYOUT_VERSION", 99)
-    assert len(list(register.polish_all(conn, spelling(), "m"))) == 1
+    assert register.polish_left(conn, "m") == 1
+    assert register.relayout_all(conn, "m") == 1
+    assert register.polish_left(conn, "m") == 0
+    assert list(register.polish_all(conn, never, "m")) == []
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == (
+        "오늘은 왠지 좋아 너와 함께\n널 볼 때마다 생각이 나",
+    )
+    rows = conn.execute("SELECT line_no, before, after, applied FROM lyrics_edit")
+    assert rows.fetchall() == [(1, "웬지", "왠지", True)]
+
+
+def test_new_spelling_rule_still_asks_the_model(conn, box, monkeypatch):
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    monkeypatch.setattr(register, "POLISH_VERSION", 99)
+    assert register.relayout_all(conn, "m") == 0
+    assert register.polish_left(conn, "m") == 1
+
+
+def test_undone_edit_is_not_applied_again(conn, box, monkeypatch):
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    conn.execute("UPDATE lyrics_edit SET applied = false, verdict = '틀림'")
+    monkeypatch.setattr(register, "LAYOUT_VERSION", 99)
+    assert register.relayout_all(conn, "m") == 1
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == ("오늘은 웬지 좋아",)
+
+
+def test_lyrics_command_skips_the_model_for_layout_only(conn, box, monkeypatch, pg):
+    from ptah import cli
+
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아 너와 함께")).songs[0])
+    list(
+        register.polish_all(
+            conn, spelling(("웬지", "왠지")), f"{cli.MODEL} {cli.JUDGE}"
+        )
+    )
+    conn.execute("UPDATE lyrics_edit SET verdict = '맞음'")
+    monkeypatch.setattr(register, "LAYOUT_VERSION", 99)
+
+    def off():
+        raise AssertionError("모델을 켜면 안 된다")
+
+    monkeypatch.setattr(cli, "serving", off)
+    monkeypatch.setattr(cli, "ask_gemma", off)
+    monkeypatch.setattr(cli.db, "connect", lambda dbname="ptah_test": conn)
+    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.dump")
+    monkeypatch.setenv("PTAH_HOME", str(pg))
+    said = []
+    assert cli._lyrics(say=said.append) == 0
+    assert said[0] == "다시 만든 곡 1 (모델 없이)"

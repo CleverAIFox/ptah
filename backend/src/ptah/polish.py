@@ -4,7 +4,8 @@
 줄 수가 다른 답은 받지 않고, 바뀐 어절마다 소리가 같은지 본다.
 """
 
-from collections.abc import Callable, Collection
+import re
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
@@ -113,4 +114,37 @@ def polish(raw: str, ask: Ask, keep: Collection[str] = ()) -> Polished:
     out = spell(lay_out(text), ask, keep)
     # 글자를 고치면 띄어쓰기를 더 잘 안다. 줄 수는 그대로 둔다
     out.text = "\n".join(space(line, keep) for line in out.text.split("\n"))
+    return out
+
+
+def _word(before: str) -> re.Pattern[str]:
+    """띄어쓰기가 달라도 같은 말을 찾는다. 낱말 가운데는 찾지 않는다."""
+    letters = re.sub(r"\s", "", before)
+    return re.compile(r"(?<!\S)" + r"\s*".join(map(re.escape, letters)) + r"(?!\S)")
+
+
+def rebuild(raw: str, edits: Sequence[Edit], keep: Collection[str] = ()) -> Polished:
+    """모델 없이 다시 만든다. 띄어쓰기나 줄 규칙만 바뀌었을 때 쓴다.
+
+    원본을 지금 규칙으로 늘어놓고, 전에 받아들인 글자 고침을 다시 쓴다.
+    고침은 원래 줄에서 먼저 찾고, 줄이 옮겨졌으면 다른 줄에서 찾는다.
+    """
+    text = normalize(raw)
+    out = Polished("")
+    if not text:
+        return out
+    lines = lay_out(text).split("\n")
+    for e in edits:
+        word = _word(e.before)
+        near = e.line_no - 1
+        order = [near, *(i for i in range(len(lines)) if i != near)]
+        found = next(
+            (i for i in order if 0 <= i < len(lines) and word.search(lines[i])), None
+        )
+        if found is None:
+            out.rejected.append(e)
+            continue
+        lines[found] = word.sub(lambda _, a=e.after: a, lines[found], count=1)
+        out.edits.append(Edit(found + 1, e.before, e.after))
+    out.text = "\n".join(space(line, keep) for line in lines)
     return out
