@@ -116,6 +116,17 @@ def _check_mp3(e: Entry, mp3s: dict[str, list[Path]]) -> None:
         raise Problem(f"적은 길이와 mp3 길이가 {gap:.1f}초 다릅니다")
 
 
+def mp3_length(root: Path, artist: str, title: str) -> float | None:
+    """`노래` 폴더의 `<아티스트>-<곡명>.mp3` 길이(초). 하나로 정해지지 않으면 None."""
+    found = _index(child(root, "노래"), {".mp3"}).get(key(f"{artist}-{title}"), [])
+    if len(found) != 1:
+        return None
+    try:
+        return MP3(found[0]).info.length
+    except HeaderNotFoundError:
+        return None
+
+
 def one_song(root: Path, line: str, lyrics_raw: str, art: bytes) -> Song:
     """화면에서 넣은 한 곡. `노래.txt`의 한 줄과 같은 규칙으로 읽는다.
 

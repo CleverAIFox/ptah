@@ -29,7 +29,8 @@
           { "context": "check" },
           { "context": "pr-title" },
           { "context": "dependency-review" },
-          { "context": "python" }
+          { "context": "python" },
+          { "context": "node" }
         ]
       }
     }

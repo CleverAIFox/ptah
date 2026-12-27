@@ -5,7 +5,9 @@ description: 내 mp3 파일과 메타데이터 관리
 kind: code
 languages:
 - python
+- node
 license: MIT
+node_dir: frontend
 owner: CleverAIFox
 project_name: ptah
 python_dir: backend
