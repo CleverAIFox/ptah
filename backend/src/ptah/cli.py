@@ -12,7 +12,9 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         종료 코드.
     """
-    parser = argparse.ArgumentParser(prog="ptah", description="내 mp3 파일과 메타데이터 관리")
+    parser = argparse.ArgumentParser(
+        prog="ptah", description="내 mp3 파일과 메타데이터 관리"
+    )
     parser.parse_args(argv)
     parser.print_help()
     return 0

@@ -3,8 +3,10 @@ _commit: v0.8.0
 _src_path: https://github.com/CleverAIFox/aind.git
 description: 내 mp3 파일과 메타데이터 관리
 kind: code
-languages: []
+languages:
+- python
 license: MIT
 owner: CleverAIFox
 project_name: ptah
+python_dir: backend
 year: 2026

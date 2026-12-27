@@ -3,10 +3,11 @@ set positional-arguments
 default:
     @just --list
 
-# 클론 직후 한 번: 훅 설치, 스킬 링크, 비밀값이 키체인에 있는지 보기
+# 클론 직후 한 번: 훅 설치, 스킬 링크, 언어 도구 설치, 비밀값이 키체인에 있는지 보기
 setup:
     pre-commit install
     python3 scripts/skills.py --link
+    mise install
     python3 scripts/keychain.py list
 
 # 커밋 전 검사 전체 실행. 도구별 지침 파일은 git이 추적하지 않는 것까지 찾는다.
@@ -14,6 +15,10 @@ check:
     pre-commit run --all-files
     python3 .claude/hooks/guard.py --scan .
     python3 scripts/skills.py --check
+
+# Python 타입 검사와 시험
+check-python:
+    cd backend && uv run pyright && uv run pytest
 
 # 변경을 브랜치로 커밋하고 PR을 열어 자동 병합을 켠 뒤, 필수 검사와 병합을 기다려 just sync
 # 근거를 두 번째 인자로 주거나 물음에 답한다. 본문을 더 쓰려면 SHIP_BODY_FILE=<파일>.
