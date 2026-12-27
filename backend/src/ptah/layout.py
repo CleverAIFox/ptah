@@ -13,7 +13,7 @@ from typing import cast
 
 from kiwipiepy import Kiwi, Token
 
-LAYOUT_VERSION = 3  # 아래 값을 바꾸면 1 올린다
+LAYOUT_VERSION = 4  # 아래 값을 바꾸면 1 올린다
 
 MAX_WIDTH = 16  # 넷플릭스 한국어 자막 기준. 영문, 공백, 부호는 0.5자
 MAX_ENGLISH = 21  # 한글이 없는 줄. 넷플릭스 영어 자막 기준 42자
@@ -172,6 +172,19 @@ def _glues(left: str, right: str, alone: Token | None) -> bool:
     return True
 
 
+def _next(tokens: list[Token], i: int) -> Token | None:
+    return tokens[i + 1] if i + 1 < len(tokens) else None
+
+
+def _counted(number: Token, counter: Token, after: Token | None) -> bool:
+    """수 다음의 단위인가. `한번`은 "시험 삼아"일 수 있어 `한번만`일 때만 띄운다."""
+    if number.form not in _NUMBER or counter.form not in _COUNTER:
+        return False
+    if (number.form, counter.form) == ("한", "번"):
+        return after is not None and after.form == "만" and after.tag == "JX"
+    return True
+
+
 def _splits(word: str, last: bool = False) -> set[int]:
     """붙어 있는 한 어절에서 띄울 자리. 정해 둔 경우만, 어절을 따로 분석한다.
 
@@ -195,19 +208,18 @@ def _splits(word: str, last: bool = False) -> set[int]:
         sure = (
             # 의존 명사: 할 수, 말할 거야, 가진 것
             (tag == "NNB" and token.form in _NNB and prev == "ETM")
-            # 한 번, 한 잔
+            # 두 번, 한 잔, 한 번만
             or (
                 token.form in _COUNTER
                 and prev in ("MM", "NR")
-                and before.form in _NUMBER
+                and _counted(before, token, after)
             )
-            # 다시 한 번
+            # 다시 한 번만
             or (
                 tag == "MM"
-                and token.form in _NUMBER
                 and prev == "MAG"
                 and after is not None
-                and after.form in _COUNTER
+                and _counted(token, after, _next(tokens, i + 1))
             )
             # 할 때: 받침으로 줄어든 ㄹ 뒤의 이름씨. 잔물(잘+ㄴ)처럼 ㄴ은 낱말일 수 있다
             or (prev == "ETM" and shrunk and before.form == "ᆯ" and tag == "NNG")

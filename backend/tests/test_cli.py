@@ -18,3 +18,32 @@ def test_folders_need_both(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["folders", "하나"])
     assert "함께" in capsys.readouterr().err
+
+
+def test_lines_show_up_through_a_pipe() -> None:
+    """파이프로 받아도 끝나기 전에 한 줄씩 보인다(사용자 지시)."""
+    import subprocess
+    import sys
+    from selectors import EVENT_READ, DefaultSelector
+
+    child = (
+        "import sys, time\n"
+        "from ptah import cli\n"
+        "def folders(paths, say=print):\n"
+        "    say('하나')\n"
+        "    time.sleep(30)\n"
+        "    return 0\n"
+        "cli._folders = folders\n"
+        "sys.exit(cli.main(['folders']))\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", child], stdout=subprocess.PIPE, text=True
+    ) as run:
+        try:
+            assert run.stdout is not None
+            with DefaultSelector() as sel:
+                sel.register(run.stdout, EVENT_READ)
+                assert sel.select(timeout=10), "끝날 때까지 아무것도 나오지 않았다"
+            assert run.stdout.readline() == "하나\n"
+        finally:
+            run.kill()

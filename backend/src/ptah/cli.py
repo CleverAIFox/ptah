@@ -1,6 +1,7 @@
 """명령줄 입구. DB를 바꾼 명령은 끝에 SSD로 백업한다."""
 
 import argparse
+import io
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -79,6 +80,13 @@ def _add(folder: Path | None, write: bool, say: Say = print) -> int:
     return 1 if done["실패"] or report.problems else 0
 
 
+def _unjudged(conn: psycopg.Connection) -> int:
+    row = conn.execute(
+        "SELECT count(*) FROM lyrics_edit WHERE applied AND verdict IS NULL"
+    ).fetchone()
+    return row[0] if row else 0
+
+
 def _lyrics(limit: int | None = None, say: Say = print) -> int:
     home = find_home()
     changed = failed = judged = 0
@@ -88,27 +96,31 @@ def _lyrics(limit: int | None = None, say: Say = print) -> int:
         # 띄어쓰기와 줄 규칙만 바뀐 곡은 모델 없이 다시 만든다
         if redone := relayout_all(conn, model):
             say(f"다시 만든 곡 {redone} (모델 없이)")
-        waiting = conn.execute(
-            "SELECT count(*) FROM lyrics_edit WHERE applied AND verdict IS NULL"
-        ).fetchone()
-        if not polish_left(conn, model) and waiting == (0,):
+        if not polish_left(conn, model) and not _unjudged(conn):
             if redone:
                 say(f"✓ 백업 {db.backup(home).name}")
             return 0
+        total = polish_left(conn, model)
+        if limit is not None:
+            total = min(total, limit)
         try:
             with serving():
-                for song in islice(polish_all(conn, ask_gemma(), model), limit):
+                songs = islice(polish_all(conn, ask_gemma(), model), limit)
+                for no, song in enumerate(songs, 1):
                     if song.result is None:
                         failed += 1
-                        say(f"✕ {song.name}: {song.why}")
+                        say(f"✕ {no}/{total} {song.name}: {song.why}")
                         continue
                     changed += 1
-                    say(f"✓ {song.name}")
+                    say(f"✓ {no}/{total} {song.name}")
                 if changed:
                     unload(MODEL)
-                for one in judge_all(conn, ask_judge()):
-                    judged += 1
-                    say(f"{one.verdict}  {one.before} → {one.after}  ({one.name})")
+                asks = _unjudged(conn)
+                for judged, one in enumerate(judge_all(conn, ask_judge()), 1):
+                    say(
+                        f"{judged}/{asks} {one.verdict}"
+                        f"  {one.before} → {one.after}  ({one.name})"
+                    )
                 if judged:
                     unload(JUDGE)
         except ModelOff as e:
@@ -244,6 +256,9 @@ def _keep(word: str, say: Say = print) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """`just ptah <명령>`이 부른다."""
+    # 파이프로 받아도 한 줄씩 바로 보이게 한다. 기본은 끝날 때 한꺼번에 나온다
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(prog="ptah")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("up", help="DB를 준비한다. 비어 있으면 백업에서 되살린다")

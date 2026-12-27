@@ -11,7 +11,7 @@ from fakes import answers, spelling
 
 from ptah import gemma
 from ptah.polish import Edit, NotPolished, polish, rebuild, spell
-from ptah.sound import same_sound
+from ptah.sound import known_fix, same_sound
 
 LONG = "창밖에 비가 내리면 우산도 없이 걷떤 그 골목길이 자꾸만 생각나"
 LONG_OK = "창밖에 비가 내리면\n우산도 없이 걷던 그 골목길이\n자꾸만 생각나"
@@ -123,6 +123,7 @@ def test_spacing_is_fixed_again_after_letters():
         ("곰곰히", "곰곰이"),
         ("햇어", "했어"),
         ("갈꺼야", "갈 거야"),
+        ("갈 거에요", "갈 거예요"),
     ],
 )
 def test_same_sound(before, after):
@@ -263,3 +264,28 @@ def test_rebuild_reapplies_spelling_without_the_model():
     )
     assert [(e.line_no, e.before) for e in out.edits] == [(1, "웬지"), (3, "할수")]
     assert out.rejected == [Edit(2, "i", "I")]  # 낱말 가운데는 바꾸지 않는다
+
+
+def test_rebuild_checks_edits_again():
+    """막는 기준으로 다시 본다. 소리가 바뀌는 고침과 지킬 말은 쓰지 않는다."""
+    out = rebuild(
+        "오늘은 웬지 좋아\n널 잊어",
+        [Edit(1, "웬지", "왠지"), Edit(2, "잊어", "잃어")],
+        ["웬지"],
+    )
+    assert out.text == "오늘은 웬지 좋아\n널 잊어"
+    assert out.edits == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "sure"),
+    [
+        ("거에요", "거예요", True),
+        ("않하고", "안 하고", True),
+        ("몇일", "며칠", True),
+        ("않네", "안네", False),  # 않다의 활용일 수 있다
+        ("웬지", "왠지", False),  # 판정자가 본다
+    ],
+)
+def test_known_fix(before, after, sure):
+    assert known_fix(before, after) is sure
