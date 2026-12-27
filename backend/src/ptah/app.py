@@ -8,6 +8,7 @@
 import fcntl
 import json
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -98,6 +99,8 @@ class Window:
             return
         self.view.restore()
         self.view.show()
+        if sys.platform != "darwin":  # 앱은 맥에서만 돈다. 리눅스 CI의 형 검사용
+            return
         import AppKit
         from PyObjCTools import AppHelper
 
