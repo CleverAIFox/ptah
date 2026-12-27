@@ -1,5 +1,6 @@
 """짝지은 곡을 DB에 넣고, 아직 다듬지 않은 가사를 다듬는다."""
 
+import re
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from .inbox import Entry, Problem, Song, check_mp3, key
 from .judge import JUDGE_VERSION
 from .layout import LAYOUT_VERSION
 from .lyrics import RULE_VERSION, normalize
-from .polish import POLISH_VERSION, Ask, NotPolished, Polished, polish
+from .polish import POLISH_VERSION, Ask, Edit, NotPolished, Polished, polish, rebuild
 
 _FIND_ALBUM = """
 SELECT album_id FROM album WHERE title = %(title)s AND art_sha256 = sha256(%(art)s)
@@ -218,6 +219,60 @@ def verify(conn: psycopg.Connection, track_ids: list[int]) -> list[int]:
 def _made(model: str) -> str:
     versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
     return f"{versions} 판정{JUDGE_VERSION} {model}"
+
+
+_LAYOUT = re.compile(r" 줄\d+ ")
+
+
+def relayout_all(conn: psycopg.Connection, model: str) -> int:
+    """띄어쓰기와 줄 규칙만 바뀐 곡을 모델 없이 다시 만든다. 다시 만든 곡 수.
+
+    원본과 전에 받아들인 글자 고침으로 만든다. 판정은 그대로 둔다.
+    """
+    made = _made(model)
+    rest = _LAYOUT.sub(" ", made)
+    keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
+    rows = conn.execute(
+        "SELECT track_id, lyrics_raw, lyrics_made FROM track"
+        " WHERE verified_at IS NOT NULL AND lyrics_made IS DISTINCT FROM %s"
+        " ORDER BY track_id",
+        (made,),
+    ).fetchall()
+    done = 0
+    for track_id, raw, old in rows:
+        if old is None or _LAYOUT.sub(" ", old) != rest:
+            continue  # 글자 규칙이나 모델이 바뀌면 polish_all이 처음부터 한다
+        edits = conn.execute(
+            "SELECT ctid, line_no, before, after FROM lyrics_edit"
+            " WHERE track_id = %s AND applied ORDER BY line_no, ctid",
+            (track_id,),
+        ).fetchall()
+        result = rebuild(raw, [Edit(n, b, a) for _, n, b, a in edits], keep)
+        with conn.transaction():
+            saved = conn.execute(
+                "UPDATE track SET lyrics = %s, lyrics_made = %s"
+                " WHERE track_id = %s AND lyrics_raw = %s",
+                (result.text, made, track_id, raw),
+            )
+            if not saved.rowcount:
+                continue
+            placed = {(e.before, e.after): [] for e in result.edits}
+            for e in result.edits:
+                placed[e.before, e.after].append(e.line_no)
+            for ctid, _, before, after in edits:
+                lines = placed.get((before, after))
+                if lines:  # 줄이 옮겨졌으면 줄 번호를 따라 고친다
+                    conn.execute(
+                        "UPDATE lyrics_edit SET line_no = %s WHERE ctid = %s",
+                        (lines.pop(0), ctid),
+                    )
+                else:  # 다시 찾지 못한 고침은 적용하지 않은 것으로 둔다
+                    conn.execute(
+                        "UPDATE lyrics_edit SET applied = false WHERE ctid = %s",
+                        (ctid,),
+                    )
+        done += 1
+    return done
 
 
 def polish_left(conn: psycopg.Connection, model: str) -> int:

@@ -10,7 +10,7 @@ import pytest
 from fakes import answers, spelling
 
 from ptah import gemma
-from ptah.polish import NotPolished, polish, spell
+from ptah.polish import Edit, NotPolished, polish, rebuild, spell
 from ptah.sound import same_sound
 
 LONG = "창밖에 비가 내리면 우산도 없이 걷떤 그 골목길이 자꾸만 생각나"
@@ -250,3 +250,16 @@ def test_ask_judge(server):
     server["reply"] = {}
     gemma.unload("m")
     assert server["body"] == {"model": "m", "keep_alive": 0}
+
+
+def test_rebuild_reapplies_spelling_without_the_model():
+    """모델이 고친 글자를 다시 쓰고 띄어쓰기와 줄은 지금 규칙으로 만든다."""
+    raw = "오늘은 웬지 좋아 너와 함께\n it is time to go home\n그래도 할수 있어 정말로"
+    edits = [Edit(1, "웬지", "왠지"), Edit(2, "i", "I"), Edit(9, "할수", "할수")]
+    out = rebuild(raw, edits)
+    assert (
+        out.text
+        == "오늘은 왠지 좋아 너와 함께\nit is time to go home\n그래도 할 수 있어 정말로"
+    )
+    assert [(e.line_no, e.before) for e in out.edits] == [(1, "웬지"), (3, "할수")]
+    assert out.rejected == [Edit(2, "i", "I")]  # 낱말 가운데는 바꾸지 않는다

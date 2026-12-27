@@ -15,7 +15,16 @@ from .gemma import JUDGE, MODEL, ModelOff, ask_gemma, ask_judge, serving, unload
 from .home import NoHome, find_home, folders, set_folders
 from .inbox import Problem, read_inbox
 from .judge import VERDICTS, judge_all
-from .register import changes, keep_word, polish_all, save, unverified, verify
+from .register import (
+    changes,
+    keep_word,
+    polish_all,
+    polish_left,
+    relayout_all,
+    save,
+    unverified,
+    verify,
+)
 
 type Say = Callable[[str], None]  # 명령의 출력. 화면은 진행 기록에 모은다
 
@@ -74,12 +83,21 @@ def _lyrics(limit: int | None = None, say: Say = print) -> int:
     home = find_home()
     changed = failed = judged = 0
     stopped = ""
+    model = f"{MODEL} {JUDGE}"
     with db.connect() as conn:
+        # 띄어쓰기와 줄 규칙만 바뀐 곡은 모델 없이 다시 만든다
+        if redone := relayout_all(conn, model):
+            say(f"다시 만든 곡 {redone} (모델 없이)")
+        waiting = conn.execute(
+            "SELECT count(*) FROM lyrics_edit WHERE applied AND verdict IS NULL"
+        ).fetchone()
+        if not polish_left(conn, model) and waiting == (0,):
+            if redone:
+                say(f"✓ 백업 {db.backup(home).name}")
+            return 0
         try:
             with serving():
-                for song in islice(
-                    polish_all(conn, ask_gemma(), f"{MODEL} {JUDGE}"), limit
-                ):
+                for song in islice(polish_all(conn, ask_gemma(), model), limit):
                     if song.result is None:
                         failed += 1
                         say(f"✕ {song.name}: {song.why}")
