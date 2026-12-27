@@ -1,35 +1,24 @@
-"""백업, 되살리기, 표 갱신 시험. 맥을 포맷한 상황을 흉내 낸다.
-
-곡은 SQL로 바로 넣는다. 등록 명령으로 넣는 시험은 등록 코드와 함께 둔다.
-"""
+"""백업, 되살리기, 표 갱신 시험. 맥을 포맷한 상황을 흉내 낸다."""
 
 import os
+import shutil
 
 import pytest
 from fakes import JPEG
 
-from ptah import cli, db
+from ptah import cli, db, register
+from ptah.inbox import read_inbox
 
 T = "ptah_test"
+
+
+pytestmark = pytest.mark.usefixtures("stamped")
 
 
 def wipe():
     with db.connect(T) as c:
         c.execute("DROP SCHEMA public CASCADE")
         c.execute("CREATE SCHEMA public")
-
-
-def put(c, title, art=JPEG):
-    """지어낸 곡 하나를 넣는다."""
-    (album_id,) = c.execute(
-        "INSERT INTO album (title, art) VALUES (%s, %s) RETURNING album_id",
-        (f"{title} 앨범", art),
-    ).fetchone()
-    c.execute(
-        "INSERT INTO track (album_id, title, artist, duration_ms, source,"
-        " lyrics_raw, lyrics) VALUES (%s, %s, '가수', 180000, '애플', %s, %s)",
-        (album_id, title, f"{title} 가사", f"{title} 가사"),
-    )
 
 
 def everything(c):
@@ -39,19 +28,26 @@ def everything(c):
     ).fetchall()
 
 
-def test_format_and_restore(pg):
+def test_format_and_restore(pg, box):
     assert db.prepare(pg, T).startswith("새로 만듦")
+    box()
+    root = box("노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2")
     with db.connect(T) as c:
-        put(c, "노래1")
-        put(c, "노래2")
+        for song in read_inbox(root).songs:
+            register.save(c, song)
         before = everything(c)
     path = db.backup(pg, T)
     wipe()
     assert db.prepare(pg, T) == f"{path.name}에서 되살림"
     with db.connect(T) as c:
         assert everything(c) == before and len(before) == 2
-        put(c, "노래3")  # 되살린 DB에 이어서 넣을 수 있다
-        assert len(everything(c)) == 3
+        # 되살린 DB에 이어서 넣을 수 있다
+        more = box("노래3/다//앨범3///3:00", "다-노래3", 180, "노래3", "앨범3")
+        assert [register.save(c, s) for s in read_inbox(more).songs] == [
+            "그대로",
+            "그대로",
+            "새로 넣음",
+        ]
 
 
 def test_empty_db_without_ssd_stops(pg):
@@ -64,9 +60,9 @@ def test_ready_db_does_not_need_ssd(pg):
     assert db.prepare(None, T) == "그대로"
 
 
-def test_newest_backup_wins(pg, conn):
+def test_newest_backup_wins(pg, box, conn):
     db.backup(pg, T)
-    put(conn, "노래1")
+    register.save(conn, read_inbox(box()).songs[0])
     db.backup(pg, T)
     conn.close()
     wipe()
@@ -76,8 +72,8 @@ def test_newest_backup_wins(pg, conn):
 
 
 @pytest.mark.parametrize("cut", [0.5, 0.999])
-def test_broken_backup_changes_nothing(pg, conn, cut):
-    put(conn, "노래1", JPEG + os.urandom(200_000))
+def test_broken_backup_changes_nothing(pg, box, conn, cut):
+    register.save(conn, read_inbox(box(image=JPEG + os.urandom(200_000))).songs[0])
     good = db.backup(pg, T)
     conn.close()
     broken = good.with_name(good.name.replace("ptah-2", "ptah-9"))
@@ -152,13 +148,25 @@ def ssd(pg, monkeypatch):
     return pg
 
 
-def test_up_from_empty_to_restored(ssd, capsys):
+def test_commands_from_empty_to_restored(ssd, box, capsys):
+    root = box()
     assert cli.main(["up"]) == 0
     assert "백업이 없습니다" in capsys.readouterr().out
-    with db.connect() as c:
-        put(c, "노래1")
-    db.backup(ssd)
+    assert cli.main(["add", str(root)]) == 0
+    assert not (ssd / "ptah" / "backup").exists()
+    assert cli.main(["add", str(root), "--write"]) == 0
+    assert "새로 넣음 1" in capsys.readouterr().out
+    assert len(db.backups(ssd)) == 1
+    cli.main(["add", str(root), "--write"])
+    assert len(db.backups(ssd)) == 1  # 바뀐 것이 없으면 백업도 없다
     wipe()
     assert cli.main(["up"]) == 0
     out = capsys.readouterr().out
-    assert "되살림" in out and "곡 1, 다듬을 가사 1" in out
+    assert "되살림" in out and "곡 1, 확인할 곡 0, 다듬을 가사 1" in out
+
+
+def test_inbox_on_ssd_is_the_default(ssd, box, capsys):
+    cli.main(["up"])
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    assert cli.main(["add", "--write"]) == 0
+    assert "새로 넣음 1" in capsys.readouterr().out

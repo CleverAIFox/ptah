@@ -34,3 +34,19 @@ def conn(pg):
     db.prepare(pg, TEST_DB)
     with db.connect(TEST_DB) as c:
         yield c
+
+
+@pytest.fixture
+def stamped(monkeypatch):
+    """넣는 곡마다 확인 도장까지 찍는다. 확인 단계를 보지 않는 시험이 쓴다."""
+    from ptah import cli, register
+
+    real = register.save
+
+    def save(conn, song):
+        done = real(conn, song)
+        conn.execute("UPDATE track SET verified_at = now() WHERE verified_at IS NULL")
+        return done
+
+    monkeypatch.setattr(register, "save", save)
+    monkeypatch.setattr(cli, "save", save)
