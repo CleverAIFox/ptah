@@ -205,7 +205,11 @@ def _copy(src: sqlite3.Connection, target: Path) -> None:
 
 def backup(home: Path, file: Path | None = None) -> Path:
     """DB를 SSD에 백업하고, 백업을 열어 검사한 뒤에 지문을 붙인 이름을 준다."""
-    folder = home / OWN / "backup"
+    return _backup_into(home / OWN / "backup", file)
+
+
+def _backup_into(folder: Path, file: Path | None = None) -> Path:
+    """폴더 하나에 검사한 백업을 남기고, 최근 KEEP개만 둔다."""
     folder.mkdir(parents=True, exist_ok=True)
     part = folder / f"ptah-{datetime.now():%Y%m%d-%H%M%S-%f}.part"
     try:
@@ -222,7 +226,7 @@ def backup(home: Path, file: Path | None = None) -> Path:
         part.replace(done)
     finally:
         part.unlink(missing_ok=True)
-    for old in backups(home)[:-KEEP]:
+    for old in sorted(folder.glob(f"ptah-*{SUFFIX}"))[:-KEEP]:
         old.unlink()
     return done
 
@@ -242,16 +246,23 @@ def restore(source: Path, target: Path) -> None:
         part.unlink(missing_ok=True)
 
 
-def _migrate(conn: Conn) -> list[str]:
-    """아직 적용하지 않은 `schema/NNNN_*.sql`을 번호 순서로 하나씩 묶어 적용한다."""
+def _pending(conn: Conn) -> list[tuple[str, str]]:
+    """아직 적용하지 않은 `schema/NNNN_*.sql`의 (번호, SQL). 번호 순서."""
     conn.execute("CREATE TABLE IF NOT EXISTS applied (name TEXT PRIMARY KEY) STRICT")
     done = {name for (name,) in conn.execute("SELECT name FROM applied").fetchall()}
-    new = []
+    found = []
     for sql in sorted(files("ptah").joinpath("schema").iterdir(), key=lambda p: p.name):
         number = sql.name.partition("_")[0]
         if number in done or not sql.name.endswith(".sql"):
             continue
-        script = sql.read_text(encoding="utf-8")
+        found.append((number, sql.read_text(encoding="utf-8")))
+    return found
+
+
+def _migrate(conn: Conn, pending: list[tuple[str, str]]) -> list[str]:
+    """SQL을 번호 순서로 하나씩 묶어 적용한다. 실패하면 그것만 되돌리고 멈춘다."""
+    new = []
+    for number, script in pending:
         try:
             conn.executescript(
                 f"BEGIN IMMEDIATE;\n{script}\n;\n"
@@ -272,7 +283,8 @@ def prepare(home: Path | None, file: Path | None = None) -> str:
     """
     file = file or path()
     did = "그대로"
-    if not file.is_file():
+    existed = file.is_file()
+    if not existed:
         if home is None:
             raise DbProblem("DB가 없습니다. 백업이 있는 SSD를 꽂으세요")
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -283,6 +295,13 @@ def prepare(home: Path | None, file: Path | None = None) -> str:
             _open(file).close()
             did = "새로 만듦"
     with connect(file) as conn:
-        if new := _migrate(conn):
+        pending = _pending(conn)
+        if pending and existed:
+            # 표 모양을 바꾸는 새 판: 바꾸기 전에 백업한다. SSD가 없으면 DB 옆에 둔다
+            if home is not None:
+                backup(home, file)
+            else:
+                _backup_into(file.parent / "backup", file)
+        if new := _migrate(conn, pending):
             did += f", 표 적용 {' '.join(new)}"
     return did

@@ -173,6 +173,54 @@ def test_new_schema_file_applies_after_restore(pg, conn, monkeypatch, tmp_path):
     assert db.prepare(pg) == "그대로"
 
 
+def later_schema(monkeypatch, tmp_path):
+    """새 판이 표 모양을 바꾸는 SQL 하나를 더 가져온 상황."""
+    folder = tmp_path / "pkg" / "schema"
+    shutil.copytree(db.files("ptah").joinpath("schema"), folder)  # type: ignore[arg-type]
+    (folder / "9999_x.sql").write_text("CREATE TABLE later (x INTEGER) STRICT;")
+    monkeypatch.setattr(db, "files", lambda _: folder.parent)
+
+
+def test_shape_change_backs_up_first(pg, conn, box, monkeypatch, tmp_path):
+    box("노래/가수//앨범///3:00", "가수-노래", 180, "노래", "앨범")
+    conn.close()
+    later_schema(monkeypatch, tmp_path)
+    assert db.backups(pg) == []
+    assert db.prepare(pg).endswith("표 적용 9999")
+    (saved,) = db.backups(pg)
+    with sqlite3.connect(saved) as old:
+        names = {n for (n,) in old.execute("SELECT name FROM sqlite_schema")}
+    assert "later" not in names  # 바꾸기 전의 모양 그대로 남았다
+    assert db.prepare(pg) == "그대로"
+    assert len(db.backups(pg)) == 1  # 바꿀 것이 없으면 뜨지 않는다
+
+
+def test_shape_change_without_ssd_backs_up_beside_the_db(
+    pg, conn, monkeypatch, tmp_path
+):
+    conn.close()
+    later_schema(monkeypatch, tmp_path)
+    assert db.prepare(None).endswith("표 적용 9999")
+    (saved,) = (db.path().parent / "backup").glob("ptah-*.sqlite3")
+    db.check_file(saved)
+    assert db.backups(pg) == []
+
+
+def test_failed_backup_leaves_the_shape_alone(pg, conn, monkeypatch, tmp_path):
+    conn.close()
+    later_schema(monkeypatch, tmp_path)
+
+    def broken(home, file=None):
+        raise db.DbProblem("백업 실패: 디스크가 가득 참")
+
+    monkeypatch.setattr(db, "backup", broken)
+    with pytest.raises(db.DbProblem, match="백업 실패"):
+        db.prepare(pg)
+    with db.connect() as c:
+        found = c.execute("SELECT name FROM sqlite_schema WHERE name = 'later'")
+        assert found.fetchall() == []
+
+
 def test_half_applied_schema_is_undone(pg, conn, monkeypatch, tmp_path):
     folder = tmp_path / "pkg" / "schema"
     shutil.copytree(db.files("ptah").joinpath("schema"), folder)  # type: ignore[arg-type]
