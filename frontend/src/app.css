@@ -876,3 +876,40 @@ textarea:focus-visible {
 		font-size: 30px;
 	}
 }
+
+/* 맥 앱: 닫기 물음과 새 판 알림 */
+.scrim {
+	position: fixed;
+	inset: 0;
+	display: grid;
+	place-items: center;
+	background: color-mix(in srgb, var(--c-page-text) 40%, transparent);
+	z-index: 10;
+}
+
+.ask {
+	max-width: 520px;
+	margin: 24px;
+	padding: 32px;
+}
+
+.ask h2 {
+	margin: 0 0 12px;
+}
+
+.ask-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 12px;
+	margin-top: 24px;
+}
+
+.new-version {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	margin: 0 40px 16px;
+	padding: 12px 20px;
+	border-radius: var(--radius-button);
+}

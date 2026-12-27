@@ -8,7 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from .judge import PROMPT, SCHEMA, Judge, question, verdict
 from .polish import Ask
@@ -41,6 +41,7 @@ def serving(wait: float = 30) -> Iterator[None]:
     server = subprocess.Popen(
         ["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
+    _started.append(server)
     try:
         deadline = time.monotonic() + wait
         while not _is_on():
@@ -49,6 +50,28 @@ def serving(wait: float = 30) -> Iterator[None]:
             time.sleep(0.2)
         yield
     finally:
+        server.terminate()
+        server.wait(timeout=30)
+        _started.remove(server)
+
+
+_started: list[subprocess.Popen[bytes]] = []  # serving이 켠 ollama serve
+
+
+def stop_now() -> None:
+    """앱을 지금 끌 때 부른다. 쓰던 모델을 내리고, ptah가 켠 Ollama 서버만 끈다.
+
+    다른 프로그램이 켜 둔 Ollama 서버와 그 모델(maat)은 건드리지 않는다.
+    """
+    try:
+        with urllib.request.urlopen(URL + "/api/ps", timeout=5) as response:
+            loaded = {m["name"] for m in json.load(response).get("models", [])}
+    except urllib.error.URLError, TimeoutError, ValueError:
+        loaded = set()
+    for model in {MODEL, JUDGE} & loaded:  # 올라와 있지 않은 모델은 부르지 않는다
+        with suppress(ModelOff):
+            unload(model)
+    for server in list(_started):
         server.terminate()
         server.wait(timeout=30)
 

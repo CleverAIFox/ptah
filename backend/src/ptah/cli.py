@@ -4,6 +4,7 @@ import argparse
 import io
 import sqlite3
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable
 from itertools import islice
@@ -27,6 +28,14 @@ from .register import (
 )
 
 type Say = Callable[[str], None]  # 명령의 출력. 화면은 진행 기록에 모은다
+
+# 앱 창에서 "지금 멈추기"를 고르면 선다. 곡과 곡 사이에서 서므로 끝난 곡은 남는다
+STOP = threading.Event()
+
+
+def _stop_here() -> None:
+    if STOP.is_set():
+        raise KeyboardInterrupt
 
 
 def _home_or_none() -> Path | None:
@@ -105,6 +114,7 @@ def _lyrics(limit: int | None = None, say: Say = print) -> int:
             with serving():
                 songs = islice(polish_all(conn, ask_gemma(), model), limit)
                 for no, song in enumerate(songs, 1):
+                    _stop_here()
                     if song.result is None:
                         failed += 1
                         say(f"✕ {no}/{total} {song.name}: {song.why}")
@@ -115,6 +125,7 @@ def _lyrics(limit: int | None = None, say: Say = print) -> int:
                     unload(MODEL)
                 asks = _unjudged(conn)
                 for judged, one in enumerate(judge_all(conn, ask_judge()), 1):
+                    _stop_here()
                     say(
                         f"{judged}/{asks} {one.verdict}"
                         f"  {one.before} → {one.after}  ({one.name})"
@@ -138,6 +149,7 @@ def _mp3(say: Say = print) -> int:
     with db.connect() as conn:
         try:
             for made in finish_all(conn, where):
+                _stop_here()
                 did[made.did] += 1
                 for note in made.notes:
                     say(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
@@ -279,10 +291,15 @@ def main(argv: list[str] | None = None) -> int:
     stamp = sub.add_parser("verify", help="정답과 견준 곡에 확인 도장을 찍는다")
     stamp.add_argument("track_ids", type=int, nargs="+", metavar="번호")
     sub.add_parser("serve", help="화면을 연다(127.0.0.1에서만)")
+    sub.add_parser("app", help="맥 앱 창으로 연다. 창을 닫으면 모두 꺼진다")
     args = ap.parse_args(argv)
     if args.command == "folders" and len(args.paths) not in (0, 2):
         ap.error("가져올 곳과 완성할 곳을 함께 적으세요")
     try:
+        if args.command == "app":
+            from .app import main as app
+
+            return app()
         if args.command == "serve":
             from .api import PORT, serve
 
