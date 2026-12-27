@@ -119,17 +119,17 @@ def test_new_schema_file_applies_after_restore(pg, conn, monkeypatch, tmp_path):
     wipe()
     folder = tmp_path / "pkg" / "schema"
     folder.mkdir(parents=True)
-    (folder / "0002_x.sql").write_text("CREATE TABLE later (x int)")
+    (folder / "9999_x.sql").write_text("CREATE TABLE later (x int)")
     monkeypatch.setattr(db, "files", lambda _: folder.parent)
-    assert db.prepare(pg, T).endswith("표 적용 0002")
+    assert db.prepare(pg, T).endswith("표 적용 9999")
     assert db.prepare(pg, T) == "그대로"
 
 
 def test_half_applied_schema_is_undone(pg, conn, monkeypatch, tmp_path):
     folder = tmp_path / "pkg" / "schema"
     folder.mkdir(parents=True)
-    (folder / "0002_x.sql").write_text(
-        "CREATE TABLE later (x int); INSERT INTO applied VALUES ('0002')"
+    (folder / "9999_x.sql").write_text(
+        "CREATE TABLE later (x int); INSERT INTO applied VALUES ('9999')"
     )
     monkeypatch.setattr(db, "files", lambda _: folder.parent)
     with pytest.raises(Exception, match="duplicate"):

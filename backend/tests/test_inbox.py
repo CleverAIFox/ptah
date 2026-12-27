@@ -202,3 +202,16 @@ def test_spelling_is_left_alone():
 @pytest.mark.parametrize("enc", ["utf-8", "utf-8-sig", "utf-16", "cp949"])
 def test_decode_notepad_encodings(enc):
     assert rules.decode("가끔\n생각나".encode(enc)) == "가끔\n생각나"
+
+
+def test_dropped_mp3_is_saved_as_a_new_file_only(box):
+    from ptah.inbox import put_mp3
+
+    root = box()
+    saved = put_mp3(root, "아이유", "밤편지", mp3(253))
+    assert saved == root / "노래" / "아이유-밤편지.mp3"
+    with pytest.raises(Problem, match="이미 있습니다"):
+        put_mp3(root, "Crush", "가끔", mp3(100))  # 있던 파일은 덮어쓰지 않는다
+    with pytest.raises(Problem, match="읽을 수 없는"):
+        put_mp3(root, "누구", "노래", b"not an mp3")
+    assert not [p for p in (root / "노래").iterdir() if p.name.endswith(".part")]
