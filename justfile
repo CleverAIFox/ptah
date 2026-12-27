@@ -20,6 +20,10 @@ check:
 check-python:
     cd backend && uv run pyright && uv run pytest
 
+# Node 린트·타입 검사·시험
+check-node:
+    cd frontend && pnpm exec biome ci . && pnpm exec tsc --noEmit && pnpm run --if-present test
+
 # 변경을 브랜치로 커밋하고 PR을 열어 자동 병합을 켠 뒤, 필수 검사와 병합을 기다려 just sync
 # 근거를 두 번째 인자로 주거나 물음에 답한다. 본문을 더 쓰려면 SHIP_BODY_FILE=<파일>.
 # 예: just ship "docs: 원칙 7개 초안" "CleverAIFox/vault#38"

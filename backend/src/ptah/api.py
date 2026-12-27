@@ -19,9 +19,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import cli, db
+from . import cli, db, golden
 from .home import NoHome, find_home, folders, set_folders
-from .inbox import Problem, one_song
+from .inbox import Problem, mp3_length, one_song
+from .mp3 import file_name
 from .register import changes, save, unverified
 
 HOST = "127.0.0.1"
@@ -74,6 +75,14 @@ class Word(BaseModel):
     """앞으로 이 모양으로 둘 말."""
 
     word: str
+
+
+class Answer(BaseModel):
+    """골든셋 답 하나."""
+
+    before: str
+    after: str
+    right: bool
 
 
 class NewSong(BaseModel):
@@ -196,6 +205,51 @@ def create_app(port: int = PORT) -> FastAPI:
                 return [c.__dict__ for c in changes(conn)]
 
         return guard(read)
+
+    @app.get("/api/songs/{track_id}/edits")
+    def edits(track_id: int) -> list[dict[str, object]]:
+        """한 곡에서 고친 곳. 되돌린 것(applied 거짓)도 함께 보인다."""
+
+        def read() -> list[dict[str, object]]:
+            with db.connect() as conn:
+                rows = conn.execute(
+                    "SELECT line_no, before, after, applied, verdict FROM lyrics_edit"
+                    " WHERE track_id = %s ORDER BY line_no, before",
+                    (track_id,),
+                ).fetchall()
+            keys = ("line", "before", "after", "applied", "verdict")
+            return [dict(zip(keys, r, strict=True)) for r in rows]
+
+        return guard(read)
+
+    @app.get("/api/mp3")
+    def length(artist: str, title: str) -> dict[str, object]:
+        """한 곡 넣기 화면이 칸을 다 쓴 뒤 길이와 파일 이름을 미리 본다."""
+
+        def read() -> dict[str, object]:
+            seconds = mp3_length(folders(find_home()).raw, artist, title)
+            return {"seconds": seconds, "file": file_name(artist, title)}
+
+        return guard(read)
+
+    @app.get("/api/label")
+    def to_label(count: int = 20) -> list[dict[str, object]]:
+        """아직 답하지 않은 바뀐 말. `ptah label`과 같은 순서다."""
+
+        def read() -> list[dict[str, object]]:
+            known = {(p.before, p.after) for p in golden.read()}
+            with db.connect() as conn:
+                todo = [c for c in changes(conn) if (c.before, c.after) not in known]
+            return [c.__dict__ for c in todo[:count]]
+
+        return guard(read)
+
+    @app.post("/api/label")
+    def label(body: Answer) -> dict[str, int]:
+        pairs = golden.read()
+        pairs.append(golden.Pair(body.before, body.after, body.right))
+        golden.write(pairs)
+        return {"total": len(golden.read())}
 
     @app.get("/api/folders")
     def where() -> dict[str, str]:

@@ -121,6 +121,8 @@ def test_one_button_runs_to_the_end(ssd, box, client, monkeypatch, stamped):
     assert job["code"] == 0 and "만듦 1" in "\n".join(job["lines"])
     assert (ssd / "노래" / "Crush-가끔.mp3").is_file()
     assert client.post("/api/jobs/없는것", json={}).status_code == 404
+    edits = client.get("/api/songs/1/edits")
+    assert edits.status_code == 200 and isinstance(edits.json(), list)
 
 
 def test_songs_needing_a_look_come_first(ssd, box, client):
@@ -142,3 +144,48 @@ def wait(client):
             return job
         time.sleep(0.05)
     raise AssertionError("명령이 끝나지 않았다")
+
+
+def test_add_screen_reads_the_mp3_length(ssd, box, client):
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    got = client.get("/api/mp3", params={"artist": "Crush", "title": "가끔"}).json()
+    assert got["file"] == "Crush-가끔.mp3" and round(got["seconds"]) == 263
+    got = client.get("/api/mp3", params={"artist": "Crush", "title": "없는곡"}).json()
+    assert got["seconds"] is None
+
+
+def test_label_from_screen_goes_to_golden(ssd, client, tmp_path, monkeypatch):
+    path = tmp_path / "words.tsv"
+    monkeypatch.setattr(api.golden.read, "__defaults__", (path,))
+    monkeypatch.setattr(api.golden.write, "__defaults__", (path,))
+    got = client.post(
+        "/api/label", json={"before": "몇일", "after": "며칠", "right": True}
+    )
+    assert got.json() == {"total": 1}
+    assert path.read_text("utf-8") == "몇일\t며칠\t맞음\n"
+
+
+def test_one_undo_brings_the_word_back_and_rewrites_the_mp3(
+    ssd, box, client, monkeypatch, stamped
+):
+    from mutagen.id3 import ID3
+
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", lambda: spelling(("웬지", "왠지")))
+    monkeypatch.setattr(cli, "ask_judge", lambda: lambda before, after, line: "맞음")
+    shutil.copytree(
+        box(words="오늘은 웬지 좋아\n내가 먼저 갈게"),
+        ssd / "노래raw",
+        ignore=lambda *_: ["SSD"],
+    )
+    client.post("/api/jobs/run", json={})
+    assert wait(client)["code"] == 0
+    song = ssd / "노래" / "Crush-가끔.mp3"
+    assert "오늘은 왠지 좋아" in ID3(song).getall("USLT")[0].text
+
+    client.post("/api/keep", json={"word": "웬지"})
+    job = wait(client)
+    assert job["command"] == "undo" and job["code"] == 0
+    assert "오늘은 웬지 좋아" in ID3(song).getall("USLT")[0].text
+    [edit] = client.get("/api/songs/1/edits").json()
+    assert edit["before"] == "웬지" and edit["applied"] is False
