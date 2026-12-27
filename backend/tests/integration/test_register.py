@@ -175,6 +175,18 @@ def test_new_layout_rule_redoes_every_song_without_the_model(conn, box, monkeypa
     assert rows.fetchall() == [(1, "웬지", "왠지", True)]
 
 
+def test_record_from_before_the_check_version_is_rebuilt(conn, box):
+    """검사 판이 없던 옛 기록도 모델 없이 다시 만든다. 모델에게 다시 물으면 안 된다."""
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    old = register._made("m").replace(f" 검사{register.CHECK_VERSION}", "")
+    old = old.replace(f"줄{register.LAYOUT_VERSION}", "줄1")
+    conn.execute("UPDATE track SET lyrics_made = %s", (old,))
+    assert register.polish_left(conn, "m") == 1
+    assert register.relayout_all(conn, "m") == 1
+    assert register.polish_left(conn, "m") == 0
+
+
 def test_new_spelling_rule_still_asks_the_model(conn, box, monkeypatch):
     register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
     list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))

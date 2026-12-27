@@ -249,7 +249,7 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
     분명히 틀린 표기를 고친 것만 판정 없이 간다(`_verdict`).
     """
     made = _made(model)
-    rest = _LAYOUT.sub(" ", made)
+    rest = _LAYOUT.sub("", made)
     keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
     rows = conn.execute(
         "SELECT track_id, lyrics_raw, lyrics_made FROM track"
@@ -259,7 +259,7 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
     ).fetchall()
     done = 0
     for track_id, raw, old in rows:
-        if old is None or _LAYOUT.sub(" ", old) != rest:
+        if old is None or _LAYOUT.sub("", old) != rest:
             continue  # 글자 규칙이나 모델이 바뀌면 polish_all이 처음부터 한다
         edits = conn.execute(
             "SELECT ctid, line_no, before, after FROM lyrics_edit"
