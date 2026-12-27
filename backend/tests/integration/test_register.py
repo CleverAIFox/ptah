@@ -1,8 +1,10 @@
-"""DB 저장 시험."""
+"""DB 저장과 다듬기 시험."""
+
+from dataclasses import replace
 
 import psycopg
 import pytest
-from fakes import PNG
+from fakes import PNG, spelling
 
 from ptah import register
 from ptah.inbox import read_inbox
@@ -57,3 +59,99 @@ def test_not_an_image_is_refused(box, conn):
 def test_empty_lyrics_means_instrumental(box, conn):
     register.save(conn, read_inbox(box(words="")).songs[0])
     assert conn.execute("SELECT lyrics FROM track").fetchone() == ("",)
+
+
+def test_saving_again_keeps_polished_lyrics(box, conn):
+    song = read_inbox(box(words="않좋아 정말이야")).songs[0]
+    register.save(conn, song)
+    list(register.polish_all(conn, spelling(("않좋아", "안 좋아")), "m"))
+    assert register.save(conn, song) == "그대로"
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == ("안 좋아 정말이야",)
+
+
+def test_fixing_other_columns_keeps_polished_lyrics(box, conn):
+    song = read_inbox(box(words="않좋아 정말이야")).songs[0]
+    register.save(conn, song)
+    list(register.polish_all(conn, spelling(("않좋아", "안 좋아")), "m"))
+    moved = replace(song, entry=replace(song.entry, album="다른 앨범"))
+    assert register.save(conn, moved) == "고침"
+    row = conn.execute("SELECT lyrics, lyrics_made IS NULL FROM track").fetchone()
+    assert row == ("안 좋아 정말이야", False)
+
+
+def test_keeping_word_that_was_never_changed_redoes_nothing(box, conn):
+    register.save(conn, read_inbox(box(words="푸른 바다 정말이야")).songs[0])
+    list(register.polish_all(conn, spelling(("바다", "하늘")), "m"))
+    assert register.keep_word(conn, "바다") == 0
+
+
+def test_polish_resumes_and_repeats_only_when_basis_changes(box, conn):
+    register.save(conn, read_inbox(box(words="않좋아 정말이야")).songs[0])
+    ask = spelling(("않좋아", "안 좋아"))
+    assert [d.name for d in register.polish_all(conn, ask, "m")] == ["Crush - 가끔"]
+    assert list(register.polish_all(conn, ask, "m")) == []
+    assert len(list(register.polish_all(conn, ask, "다른 모델"))) == 1
+    row = conn.execute("SELECT line_no, before, after, applied FROM lyrics_edit")
+    assert row.fetchall() == [(1, "않좋아", "안 좋아", True)]
+
+
+def test_kept_word_is_undone_everywhere(box, conn):
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
+    ask = spelling(("웬지", "왠지"))
+    list(register.polish_all(conn, ask, "m"))
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == ("오늘은 왠지 좋아",)
+    assert register.keep_word(conn, "웬지") == 1
+    list(register.polish_all(conn, ask, "m"))
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == ("오늘은 웬지 좋아",)
+
+
+def test_failed_song_is_left_for_next_time(box, conn):
+    register.save(
+        conn,
+        read_inbox(box(words="우산도 없이 걷던 골목길\n자꾸만 생각나는 밤")).songs[0],
+    )
+    done = list(register.polish_all(conn, lambda p, t: "한 줄로 합쳐 버림", "m"))
+    assert done[0].result is None
+    assert conn.execute("SELECT lyrics_made FROM track").fetchone() == (None,)
+
+
+def test_kept_spacing_redoes_only_songs_with_that_word(conn, box):
+    box(words="술 한잔에 널 잊어")
+    root = box(
+        "노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2", words="비가 내려"
+    )
+    for song in read_inbox(root).songs:
+        register.save(conn, song)
+    list(register.polish_all(conn, spelling(), "m"))
+    assert register.keep_word(conn, "한잔") == 1
+    list(register.polish_all(conn, spelling(), "m"))
+    rows = conn.execute("SELECT lyrics FROM track ORDER BY track_id").fetchall()
+    assert rows == [("술 한잔에 널 잊어",), ("비가 내려",)]
+    assert register.keep_word(conn, "한 잔") == 1  # 마음을 바꾸면 새것만 남는다
+    kept = conn.execute("SELECT word FROM lyrics_keep").fetchall()
+    assert kept == [("한 잔",)]
+
+
+def test_changes_are_grouped_across_songs(conn, box):
+    box(words="너를 만난게\n오늘은 웬지 좋아")
+    root = box(
+        "노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2", words="널 만난게"
+    )
+    for song in read_inbox(root).songs:
+        register.save(conn, song)
+    assert register.changes(conn) == []  # 아직 안 다듬은 곡은 뺀다
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    found = register.changes(conn)
+    assert [(c.before, c.after, c.songs) for c in found] == [
+        ("만난게", "만난 게", 2),
+        ("웬지", "왠지", 1),
+    ]
+    assert "만난 게" in found[0].where
+
+
+def test_new_layout_rule_redoes_every_song(conn, box, monkeypatch):
+    register.save(conn, read_inbox(box(words="너를 만난 게")).songs[0])
+    list(register.polish_all(conn, spelling(), "m"))
+    assert list(register.polish_all(conn, spelling(), "m")) == []
+    monkeypatch.setattr(register, "LAYOUT_VERSION", 99)
+    assert len(list(register.polish_all(conn, spelling(), "m"))) == 1

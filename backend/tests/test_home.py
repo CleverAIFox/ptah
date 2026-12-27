@@ -29,7 +29,7 @@ def test_none_and_two_are_refused(volumes, capsys):
     make(volumes, "USB/노래")  # 노래 폴더만으로는 정하지 않는다
     with pytest.raises(home.NoHome, match="찾지 못"):
         home.find_home()
-    assert cli.main(["folders"]) == 1 and "SSD" in capsys.readouterr().out
+    assert cli.main(["add"]) == 1 and "SSD" in capsys.readouterr().out
     make(volumes, "a/노래raw", "b/노래raw")
     with pytest.raises(home.NoHome, match="여러 개"):
         home.find_home()

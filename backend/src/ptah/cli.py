@@ -3,14 +3,18 @@
 import argparse
 import sys
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 
 import psycopg
 
-from . import db
+from . import db, golden
+from .finish import finish_all, strangers
+from .gemma import JUDGE, MODEL, ModelOff, ask_gemma, ask_judge, serving, unload
 from .home import NoHome, find_home, folders, set_folders
 from .inbox import Problem, read_inbox
-from .register import save, unverified, verify
+from .judge import VERDICTS, judge_all
+from .register import changes, keep_word, polish_all, save, unverified, verify
 
 
 def _home_or_none() -> Path | None:
@@ -63,12 +67,125 @@ def _add(folder: Path | None, write: bool) -> int:
     return 1 if done["실패"] or report.problems else 0
 
 
+def _lyrics(limit: int | None = None) -> int:
+    home = find_home()
+    changed = failed = judged = 0
+    stopped = ""
+    with db.connect() as conn:
+        try:
+            with serving():
+                for song in islice(
+                    polish_all(conn, ask_gemma(), f"{MODEL} {JUDGE}"), limit
+                ):
+                    if song.result is None:
+                        failed += 1
+                        print(f"✕ {song.name}: {song.why}")
+                        continue
+                    changed += 1
+                    print(f"✓ {song.name}")
+                if changed:
+                    unload(MODEL)
+                for one in judge_all(conn, ask_judge()):
+                    judged += 1
+                    print(f"{one.verdict}  {one.before} → {one.after}  ({one.name})")
+                if judged:
+                    unload(JUDGE)
+        except ModelOff as e:
+            stopped = f"✕ {e}. 고치고 다시 돌리면 이어서 합니다"
+        except KeyboardInterrupt:
+            stopped = "! 멈췄습니다. 다시 돌리면 이어서 합니다"
+    if changed or judged:
+        print(f"✓ 백업 {db.backup(home).name}")
+    if stopped:
+        print(stopped)
+    return 1 if failed or stopped else 0
+
+
+def _mp3() -> int:
+    where = folders(find_home())
+    did: Counter[str] = Counter()
+    with db.connect() as conn:
+        try:
+            for made in finish_all(conn, where):
+                did[made.did] += 1
+                for note in made.notes:
+                    print(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
+        except KeyboardInterrupt:
+            print("! 멈췄습니다. 다시 돌리면 이어서 합니다")
+            return 1
+        for name in strangers(conn, where):
+            print(f"! DB에 없는 파일: {name}")
+    print(", ".join(f"{k} {did[k]}" for k in ("만듦", "고침", "그대로", "실패")))
+    return 1 if did["실패"] else 0
+
+
+def _run() -> int:
+    """넣고, 확인 도장이 있는 곡만 완성까지 간다."""
+    bad = [step() for step in (lambda: _add(None, True), _lyrics, _mp3)]
+    with db.connect() as conn:
+        left = len(unverified(conn))
+    if left:
+        print(f"! 확인을 기다리는 곡 {left}. just ptah unverified로 봅니다")
+    return 1 if any(bad) or left else 0
+
+
 def _folders(paths: list[Path]) -> int:
     home = find_home()
     where = set_folders(home, *paths) if paths else folders(home)
     print(f"가져올 곳 {where.raw}")
     print(f"완성할 곳 {where.done}")
     return 0
+
+
+def _changes() -> int:
+    with db.connect() as conn:
+        found = changes(conn)
+    for c in found:
+        mark = "? " if c.unsure else ""
+        print(f"{mark}{c.before} → {c.after}  ({c.songs}곡)  {c.where}")
+    print(f"바뀐 말 {len(found)}가지. 틀린 것은 ptah keep '<쓸 모양>'")
+    return 0
+
+
+def _label(count: int) -> int:
+    """바뀐 말을 하나씩 보여 주고 맞는지 묻는다. 답은 골든셋에 적는다."""
+    pairs = golden.read()
+    known = {(p.before, p.after) for p in pairs}
+    with db.connect() as conn:
+        todo = [c for c in changes(conn) if (c.before, c.after) not in known]
+    done = 0
+    try:
+        for c in todo[:count]:
+            print(f"\n{c.before} → {c.after}\n    {c.where}")
+            answer = input("맞으면 o, 틀리면 x, 건너뛰려면 Enter: ").strip().lower()
+            if answer in ("o", "x"):
+                pairs.append(golden.Pair(c.before, c.after, answer == "o"))
+                done += 1
+    except KeyboardInterrupt, EOFError:
+        print()
+    golden.write(pairs)
+    print(f"✓ 골든셋에 {done}개 더함. 모두 {len(golden.read())}개")
+    return 0
+
+
+def _golden() -> int:
+    """띄어쓰기 규칙과 판정자를 골든셋으로 잰다."""
+    pairs = golden.read()
+    misses = golden.spacing_misses(pairs)
+    for p in misses:
+        said = "맞음" if p.right else "틀림"
+        print(f"✕ {p.before}: 규칙 {golden.space(p.before)}, 사람 {p.after} {said}")
+    print(f"띄어쓰기 {sum(p.spacing_only for p in pairs)}개 중 어긋남 {len(misses)}")
+    try:
+        with serving():
+            got = golden.score(pairs, ask_judge())
+    except ModelOff as e:
+        print(f"✕ {e}")
+        return 1
+    print(f"판정자 {JUDGE}, {got.total()}개")
+    for right, what in ((True, "맞는 것을"), (False, "틀린 것을")):
+        print(f"  {what}: " + ", ".join(f"{v} {got[right, v]}" for v in VERDICTS))
+    return 1 if misses else 0
 
 
 def _unverified() -> int:
@@ -91,23 +208,35 @@ def _verify(track_ids: list[int]) -> int:
     return 0
 
 
+def _keep(word: str) -> int:
+    home = find_home()
+    with db.connect() as conn:
+        again = keep_word(conn, word)
+    print(f"다시 다듬을 곡 {again}. ptah lyrics를 돌리세요")
+    print(f"✓ 백업 {db.backup(home).name}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """`just ptah <명령>`이 부른다.
-
-    Args:
-        argv: 명령줄 인자. 없으면 실제 명령줄을 읽는다.
-
-    Returns:
-        종료 코드. 멈춘 이유가 있으면 1.
-    """
+    """`just ptah <명령>`이 부른다."""
     ap = argparse.ArgumentParser(prog="ptah")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("up", help="DB를 준비한다. 비어 있으면 백업에서 되살린다")
     add = sub.add_parser("add", help="노래raw의 곡을 DB에 넣는다")
     add.add_argument("folder", type=Path, nargs="?", help="기본은 SSD의 노래raw")
     add.add_argument("--write", action="store_true", help="실제로 저장한다")
+    some = sub.add_parser("lyrics", help="아직 다듬지 않은 가사를 다듬는다")
+    some.add_argument("--limit", type=int, help="앞에서부터 이만큼만")
+    sub.add_parser("mp3", help="다듬은 곡을 완성된 mp3로 만들고 검사한다")
+    sub.add_parser("run", help="넣기, 가사, mp3를 이어서 한다")
     where = sub.add_parser("folders", help="가져올 곳과 완성할 곳을 보거나 바꾼다")
     where.add_argument("paths", type=Path, nargs="*", metavar="폴더")
+    sub.add_parser("changes", help="가사에서 바뀐 말을 모아 본다")
+    keep = sub.add_parser("keep", help="이 말은 늘 이 모양으로 쓴다")
+    keep.add_argument("word")
+    label = sub.add_parser("label", help="바뀐 말이 맞는지 답해 골든셋을 만든다")
+    label.add_argument("--count", type=int, default=100)
+    sub.add_parser("golden", help="골든셋으로 띄어쓰기 규칙과 판정자를 잰다")
     sub.add_parser("unverified", help="확인 도장이 없는 곡을 보여 준다")
     stamp = sub.add_parser("verify", help="정답과 견준 곡에 확인 도장을 찍는다")
     stamp.add_argument("track_ids", type=int, nargs="+", metavar="번호")
@@ -119,11 +248,25 @@ def main(argv: list[str] | None = None) -> int:
             return _up()
         if args.command == "add":
             return _add(args.folder, args.write)
+        if args.command == "label":
+            return _label(args.count)
+        if args.command == "golden":
+            return _golden()
         if args.command == "unverified":
             return _unverified()
         if args.command == "verify":
             return _verify(args.track_ids)
-        return _folders(args.paths)
+        if args.command == "mp3":
+            return _mp3()
+        if args.command == "run":
+            return _run()
+        if args.command == "folders":
+            return _folders(args.paths)
+        if args.command == "changes":
+            return _changes()
+        if args.command == "keep":
+            return _keep(args.word)
+        return _lyrics(args.limit)
     except (NoHome, Problem, FileNotFoundError, db.DbProblem) as e:
         print(f"✕ {e}")
         return 1

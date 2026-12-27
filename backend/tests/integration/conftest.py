@@ -48,5 +48,7 @@ def stamped(monkeypatch):
         conn.execute("UPDATE track SET verified_at = now() WHERE verified_at IS NULL")
         return done
 
+    monkeypatch.setattr(cli, "ask_judge", lambda: lambda *_: "맞음")
+    monkeypatch.setattr(cli, "unload", lambda _: None)
     monkeypatch.setattr(register, "save", save)
     monkeypatch.setattr(cli, "save", save)

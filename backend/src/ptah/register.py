@@ -1,9 +1,17 @@
-"""짝지은 곡을 DB에 넣고 확인 도장을 찍는다."""
+"""짝지은 곡을 DB에 넣고, 아직 다듬지 않은 가사를 다듬는다."""
+
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import psycopg
 
 from .inbox import Song
-from .lyrics import normalize
+from .judge import JUDGE_VERSION
+from .layout import LAYOUT_VERSION
+from .lyrics import RULE_VERSION, normalize
+from .polish import POLISH_VERSION, Ask, NotPolished, Polished, polish
 
 _FIND_ALBUM = """
 SELECT album_id FROM album WHERE title = %(title)s AND art_sha256 = sha256(%(art)s)
@@ -42,6 +50,36 @@ _ORPHANS = """
 DELETE FROM album a
 WHERE NOT EXISTS (SELECT 1 FROM track t WHERE t.album_id = a.album_id)
 """
+
+_NOT_MADE = """
+SELECT track_id, artist, title, lyrics_raw FROM track
+WHERE verified_at IS NOT NULL AND lyrics_made IS DISTINCT FROM %s
+ORDER BY track_id
+"""
+
+_EDIT = """
+INSERT INTO lyrics_edit (track_id, line_no, before, after, applied)
+VALUES (%s, %s, %s, %s, %s)
+"""
+
+# 이 말이 들어간 곳을 고쳤던 곡을 다시 다듬게 한다
+_REDO = """
+UPDATE track SET lyrics_made = NULL WHERE track_id IN (
+  SELECT track_id FROM lyrics_edit WHERE applied AND strpos(before, %(word)s) > 0
+) OR (
+  strpos(replace(lyrics, ' ', ''), replace(%(word)s, ' ', '')) > 0
+  AND strpos(lyrics, %(word)s) = 0
+)
+"""
+
+
+@dataclass(frozen=True)
+class Done:
+    """한 곡을 다듬은 결과. 못 다듬었으면 result가 없다."""
+
+    name: str
+    result: Polished | None
+    why: str
 
 
 def save(conn: psycopg.Connection, song: Song) -> str:
@@ -103,3 +141,86 @@ def verify(conn: psycopg.Connection, track_ids: list[int]) -> list[int]:
         (track_ids,),
     )
     return []
+
+
+def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]:
+    """다듬지 않았거나 옛 기준으로 다듬은 곡을 한 곡씩 다듬어 저장한다.
+
+    규칙, 지시문, 모델이 바뀌면 전체 곡이 대상이 된다. 늘 원본에서 다시 만든다.
+    """
+    versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
+    made = f"{versions} 판정{JUDGE_VERSION} {model}"
+    keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
+    for track_id, artist, title, raw in conn.execute(_NOT_MADE, (made,)).fetchall():
+        name = f"{artist} - {title}"
+        try:
+            result = polish(raw, ask, keep)
+        except NotPolished as e:
+            yield Done(name, None, str(e))
+            continue
+        with conn.transaction():
+            # 그사이 원본이 바뀌었으면 저장하지 않는다
+            saved = conn.execute(
+                "UPDATE track SET lyrics = %s, lyrics_made = %s"
+                " WHERE track_id = %s AND lyrics_raw = %s",
+                (result.text, made, track_id, raw),
+            )
+            if not saved.rowcount:
+                continue
+            conn.execute("DELETE FROM lyrics_edit WHERE track_id = %s", (track_id,))
+            for edits, applied in ((result.edits, True), (result.rejected, False)):
+                for e in edits:
+                    row = (track_id, e.line_no, e.before, e.after, applied)
+                    conn.execute(_EDIT, row)
+        yield Done(name, result, "")
+
+
+def keep_word(conn: psycopg.Connection, word: str) -> int:
+    """이 말은 앞으로 이 모양 그대로 둔다(띄어쓰기도). 다시 다듬을 곡 수를 돌려준다."""
+    with conn.transaction():
+        conn.execute(
+            "DELETE FROM lyrics_keep"
+            " WHERE replace(word, ' ', '') = replace(%s, ' ', '')",
+            (word,),
+        )
+        conn.execute("INSERT INTO lyrics_keep VALUES (%s)", (word,))
+        return conn.execute(_REDO, {"word": word}).rowcount
+
+
+@dataclass(frozen=True)
+class Change:
+    """여러 곡에서 똑같이 바뀐 말 하나."""
+
+    before: str
+    after: str
+    songs: int
+    where: str  # 바뀐 말이 있는 줄 하나
+    unsure: bool = False  # 판정자가 모름이라고 한 말
+
+
+def changes(conn: psycopg.Connection) -> list[Change]:
+    """바뀐 말을 모은다. 띄어쓰기와 글자를 함께 보고, 줄 나누기는 빼고 본다."""
+    songs: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    where: dict[tuple[str, str], str] = {}
+    rows = conn.execute(
+        "SELECT track_id, lyrics_raw, lyrics FROM track ORDER BY track_id"
+    )
+    for track_id, raw, lyrics in rows.fetchall():
+        a = normalize(raw).split()
+        b = [(w, line) for line in lyrics.split("\n") for w in line.split()]
+        diff = SequenceMatcher(None, a, [w for w, _ in b], False)
+        for tag, i1, i2, j1, j2 in diff.get_opcodes():
+            if tag != "equal":
+                pair = " ".join(a[i1:i2]), " ".join(w for w, _ in b[j1:j2])
+                songs[pair].add(track_id)
+                where.setdefault(pair, b[min(j1, len(b) - 1)][1] if b else "")
+    unsure = set(
+        conn.execute(
+            "SELECT before, after FROM lyrics_edit WHERE applied AND verdict = '모름'"
+        ).fetchall()
+    )
+    found = [
+        Change(*pair, len(ids), where[pair], pair in unsure)
+        for pair, ids in songs.items()
+    ]
+    return sorted(found, key=lambda c: (not c.unsure, -c.songs, c.before))

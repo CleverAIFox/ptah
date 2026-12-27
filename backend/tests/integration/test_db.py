@@ -170,3 +170,103 @@ def test_inbox_on_ssd_is_the_default(ssd, box, capsys):
     shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
     assert cli.main(["add", "--write"]) == 0
     assert "새로 넣음 1" in capsys.readouterr().out
+
+
+def test_lyrics_saves_what_was_done_before_the_model_died(
+    ssd, box, capsys, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from ptah.gemma import ModelOff
+
+    box(words="첫 줄이야 정말")
+    root = box(
+        "노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2", words="둘째야 정말"
+    )
+    cli.main(["up"])
+    cli.main(["add", str(root), "--write"])
+
+    def dies(prompt, text):
+        if "둘째" in text:
+            raise ModelOff("꺼짐")
+        return text
+
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", lambda: dies)
+    assert cli.main(["lyrics"]) == 1
+    assert len(db.backups(ssd)) == 2 and "이어서" in capsys.readouterr().out
+    monkeypatch.setattr(cli, "ask_gemma", lambda: lambda p, t: t)
+    assert cli.main(["lyrics"]) == 0
+    with db.connect() as c:
+        row = c.execute("SELECT count(*) FROM track WHERE lyrics_made IS NULL")
+        assert row.fetchone() == (0,)
+
+
+def test_run_waits_for_the_stamp(ssd, box, capsys, monkeypatch):
+    from contextlib import nullcontext
+
+    from fakes import spelling
+
+    from ptah import register
+
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", spelling)
+    cli.main(["up"])
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    cli.main(["add", "--write"])
+    with db.connect() as conn:
+        conn.execute("UPDATE track SET verified_at = NULL")
+        track_id = register.unverified(conn)[0][0]
+    monkeypatch.setattr(cli, "save", lambda *_: "그대로")
+    assert cli.main(["run"]) == 1
+    out = capsys.readouterr().out
+    assert "기다리는 곡 1" in out and "만듦 0" in out
+    assert cli.main(["unverified"]) == 0
+    assert f"{track_id}	가끔/Crush//" in capsys.readouterr().out
+    assert cli.main(["verify", str(track_id), "999"]) == 1
+    assert cli.main(["verify", str(track_id)]) == 0
+    assert cli.main(["run"]) == 0
+    assert "만듦 1" in capsys.readouterr().out
+
+
+def test_run_goes_from_raw_to_finished_mp3(ssd, box, capsys, monkeypatch):
+    from contextlib import nullcontext
+
+    from fakes import spelling
+
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", spelling)
+    cli.main(["up"])
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    assert cli.main(["run"]) == 0
+    assert "만듦 1" in capsys.readouterr().out
+    assert (ssd / "노래" / "Crush-가끔.mp3").is_file()
+    with (ssd / "노래raw" / "노래.txt").open("a", encoding="utf-8") as f:
+        f.write("없는 곡/가수//앨범///3:00\n")
+    assert cli.main(["run"]) == 1  # 나머지는 끝까지 가되 못 넣은 곡을 알린다
+    assert "그대로 1, 실패 0" in capsys.readouterr().out
+    (ssd / "딴 곳").mkdir()
+    assert cli.main(["folders", str(ssd / "노래raw"), str(ssd / "딴 곳")]) == 0
+    assert cli.main(["mp3"]) == 0
+    assert (ssd / "딴 곳" / "Crush-가끔.mp3").is_file()
+
+
+def test_limit_makes_only_a_few_songs(ssd, box, capsys, monkeypatch):
+    from contextlib import nullcontext
+
+    from fakes import spelling
+
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", spelling)
+    cli.main(["up"])
+    root = ssd
+    for n in "가나다":
+        root = box(f"노래/{n}//앨범///3:00", f"{n}-노래", 180, f"노래({n})", "앨범")
+    shutil.copytree(root, ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    cli.main(["add", "--write"])
+    cli.main(["lyrics", "--limit", "2"])
+    cli.main(["mp3"])
+    assert "만듦 2" in capsys.readouterr().out
+    cli.main(["lyrics"])
+    cli.main(["mp3"])
+    assert "만듦 1, 고침 0, 그대로 2" in capsys.readouterr().out

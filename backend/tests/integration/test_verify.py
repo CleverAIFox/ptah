@@ -2,9 +2,10 @@
 
 import psycopg
 import pytest
-from fakes import PNG
+from fakes import PNG, spelling
 
-from ptah import register
+from ptah import finish, register
+from ptah.home import Folders
 from ptah.inbox import read_inbox
 
 
@@ -17,6 +18,21 @@ def stamps(conn):
         v is not None
         for (v,) in conn.execute("SELECT verified_at FROM track ORDER BY track_id")
     ]
+
+
+def test_nothing_moves_without_a_stamp(conn, box, tmp_path):
+    root = box(line="가끔/Crush//가끔 - Single///4:23////벅스")
+    where = Folders(root, tmp_path / "완성")
+    load(conn, root)
+    [(track_id, line)] = register.unverified(conn)
+    assert line == "가끔/Crush//가끔 - Single///4:23////벅스"
+    assert list(register.polish_all(conn, spelling(), "m")) == []
+    assert register.verify(conn, [track_id]) == []
+    assert register.unverified(conn) == []
+    assert len(list(register.polish_all(conn, spelling(), "m"))) == 1
+    assert len(list(finish.finish_all(conn, where))) == 1
+    conn.execute("UPDATE track SET source = '애플'")  # 표기를 고치면 다시 확인한다
+    assert list(finish.finish_all(conn, where)) == []
 
 
 @pytest.mark.parametrize(
