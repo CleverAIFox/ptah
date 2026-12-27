@@ -6,34 +6,55 @@ export type Song = {
 	artist: string;
 	album: string;
 	seconds: number;
-	source: string;
-	verified: boolean;
-	made: boolean;
-	edits: number;
-	unsure: number;
-	lyrics: string;
-	raw: string;
+	art: string;
 };
 
-export type Edit = {
-	line: number;
+export type Detail = Song & { lyrics: string; raw: string; verified: boolean };
+
+export type Status = {
+	songs: number;
+	albums: number;
+	artists: number;
+	seconds: number;
+	review: number;
+};
+
+export type Word = {
 	before: string;
 	after: string;
-	applied: boolean;
-	verdict: string | null;
+	line: string;
+	where: string;
 };
+
+export type Review = { songs: Song[]; words: Word[] };
+
+export type Job = {
+	command: string;
+	code: number | null;
+	stage: string;
+	done: number;
+	total: number | null;
+	problems: string[];
+};
+
+export type Folders = { raw: string; done: string };
+
+export type Answer = { before: string; after: string; right: boolean };
 
 export type Change = {
 	before: string;
 	after: string;
 	songs: number;
 	where: string;
-	unsure: boolean;
 };
 
-export type Job = { command: string; lines: string[]; code: number | null };
-
-export type Folders = { raw: string; done: string };
+export type SongForm = {
+	title: string;
+	artist: string;
+	album: string;
+	length: string;
+	lyrics: string;
+};
 
 async function call<T>(path: string, body?: unknown): Promise<T> {
 	const res = await fetch(path, {
@@ -43,42 +64,59 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
 	});
 	const data = await res.json().catch(() => null);
 	if (!res.ok) {
-		const why =
-			data && typeof data.detail === "string" ? data.detail : res.statusText;
-		throw new Error(why);
+		const why = data && typeof data.detail === "string" ? data.detail : "";
+		throw new Error(
+			why || "서버에 닿지 않았어요. ptah serve가 켜져 있는지 봐 주세요.",
+		);
 	}
 	return data as T;
 }
 
+type Started = { command: string | null };
+
 export const api = {
+	status: () => call<Status>("/api/status"),
 	songs: () => call<Song[]>("/api/songs"),
-	edits: (id: number) => call<Edit[]>(`/api/songs/${id}/edits`),
-	changes: () => call<Change[]>("/api/changes"),
-	folders: () => call<Folders>("/api/folders"),
-	setFolders: (f: Folders) => call<Folders>("/api/folders", f),
-	chooseFolder: (prompt: string) =>
-		call<{ path: string | null }>("/api/choose-folder", { prompt }),
-	start: (name: "run" | "add" | "lyrics" | "mp3") =>
-		call<{ command: string }>(`/api/jobs/${name}`, {}),
-	job: () => call<Job | null>("/api/jobs/current"),
-	keep: (word: string) => call<{ command: string }>("/api/keep", { word }),
+	song: (id: number) => call<Detail>(`/api/songs/${id}`),
+	review: () => call<Review>("/api/review"),
+	verify: (ids: number[]) =>
+		call<{ code: number }>("/api/verify", { track_ids: ids }),
+	answer: (answers: Answer[]) =>
+		call<Started>("/api/review/words", { answers }),
+	add: (f: SongForm, art: string) =>
+		call<{ did: string }>("/api/songs", { ...f, art, source: "애플" }),
+	edit: (id: number, f: SongForm, art: string | null, mp3: string | null) =>
+		call<{ did: string }>(`/api/songs/${id}`, { ...f, art, mp3 }),
+	putMp3: (artist: string, title: string, data: string) =>
+		call<{ file: string; seconds: number | null }>("/api/mp3", {
+			artist,
+			title,
+			data,
+		}),
 	mp3: (artist: string, title: string) =>
 		call<{ seconds: number | null; file: string }>(
 			`/api/mp3?${new URLSearchParams({ artist, title })}`,
 		),
-	addSong: (song: NewSong) =>
-		call<{ did: string; backup: string | null }>("/api/songs", song),
+	start: (name: "run" | "finish") => call<Started>(`/api/jobs/${name}`, {}),
+	importFolder: () =>
+		call<Started>("/api/import", {
+			prompt: "가져올 노래가 있는 폴더를 고르세요",
+		}),
+	job: () => call<Job | null>("/api/jobs/current"),
+	folders: () => call<Folders>("/api/folders"),
+	setFolders: (f: Folders) => call<Folders>("/api/folders", f),
+	chooseFolder: (prompt: string) =>
+		call<{ path: string | null }>("/api/choose-folder", { prompt }),
 	toLabel: () => call<Change[]>("/api/label"),
-	label: (before: string, after: string, right: boolean) =>
-		call<{ total: number }>("/api/label", { before, after, right }),
+	label: (a: Answer) => call<{ total: number }>("/api/label", a),
 };
 
-export type NewSong = {
-	title: string;
-	artist: string;
-	album: string;
-	length: string;
-	source: string;
-	lyrics: string;
-	art: string;
-};
+/** 파일을 base64로. */
+export async function base64(blob: Blob): Promise<string> {
+	const bytes = new Uint8Array(await blob.arrayBuffer());
+	let text = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	}
+	return btoa(text);
+}

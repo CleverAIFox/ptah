@@ -215,13 +215,25 @@ def verify(conn: psycopg.Connection, track_ids: list[int]) -> list[int]:
     return []
 
 
+def _made(model: str) -> str:
+    versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
+    return f"{versions} 판정{JUDGE_VERSION} {model}"
+
+
+def polish_left(conn: psycopg.Connection, model: str) -> int:
+    """polish_all이 다듬을 곡 수. 화면이 "3/100"을 보이는 데 쓴다."""
+    row = conn.execute(
+        f"SELECT count(*) FROM ({_NOT_MADE}) t", (_made(model),)
+    ).fetchone()
+    return row[0] if row else 0
+
+
 def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]:
     """다듬지 않았거나 옛 기준으로 다듬은 곡을 한 곡씩 다듬어 저장한다.
 
     규칙, 지시문, 모델이 바뀌면 전체 곡이 대상이 된다. 늘 원본에서 다시 만든다.
     """
-    versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
-    made = f"{versions} 판정{JUDGE_VERSION} {model}"
+    made = _made(model)
     keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
     for track_id, artist, title, raw in conn.execute(_NOT_MADE, (made,)).fetchall():
         name = f"{artist} - {title}"

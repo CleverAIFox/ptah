@@ -20,10 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import cli, db, golden
+from .gemma import JUDGE, MODEL
 from .home import NoHome, find_home, folders, set_folders
-from .inbox import Problem, mp3_length, one_song
+from .inbox import Problem, mp3_length, one_song, put_mp3
 from .mp3 import file_name
-from .register import changes, save, unverified
+from .register import changes, keep_word, polish_left, save, unverified, update
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("PTAH_PORT", "8433"))
@@ -39,17 +40,43 @@ def _names(port: int) -> tuple[set[str], set[str]]:
     return hosts | {h.removeprefix("http://") for h in DEV_ORIGINS}, origins
 
 
+_VERDICT = ("맞음 ", "틀림 ", "모름 ")
+
+
 @dataclass
 class Job:
-    """오래 걸리는 명령 하나. 화면은 lines를 읽어 진행을 보여 준다."""
+    """오래 걸리는 명령 하나. 화면은 단계와 몇 곡째인지만 사람 말로 보인다."""
 
     command: str
-    lines: list[str] = field(default_factory=list)
+    lines: list[str] = field(
+        default_factory=list
+    )  # 명령의 원래 출력. 화면에 쏟지 않는다
     code: int | None = None  # 끝나면 종료 코드
+    stage: str = ""  # add, lyrics, judge, mp3
+    done: int = 0
+    total: int | None = None
+    problems: list[str] = field(default_factory=list)  # ✕로 시작한 줄
 
     def say(self, line: str) -> None:
-        """명령이 내는 한 줄을 모은다."""
+        """명령이 내는 한 줄을 모으고 진행을 센다."""
         self.lines.append(line)
+        if line.startswith("✕ "):
+            self.problems.append(line.removeprefix("✕ "))
+        if self.stage == "lyrics" and line.startswith(_VERDICT):
+            self.stage, self.done, self.total = "judge", 0, None
+        if (self.stage == "lyrics" and line.startswith(("✓ ", "✕ "))) or (
+            self.stage == "judge" and line.startswith(_VERDICT)
+        ):
+            self.done += 1
+
+    def begin(self, stage: str, total: int | None = None) -> None:
+        """다음 단계로 넘어간다."""
+        self.stage, self.done, self.total = stage, 0, total
+
+    def view(self) -> dict[str, object]:
+        """화면에 주는 모양. 원래 출력은 끝에 붙이지 않는다."""
+        keys = ("command", "code", "stage", "done", "total", "problems")
+        return {k: getattr(self, k) for k in keys}
 
 
 class Folder(BaseModel):
@@ -85,6 +112,32 @@ class Answer(BaseModel):
     right: bool
 
 
+class Answers(BaseModel):
+    """확인 필요에서 모은 답. 원래대로(right 거짓)인 말은 앞으로 고치지 않는다."""
+
+    answers: list[Answer]
+
+
+class NewMp3(BaseModel):
+    """화면에 놓은 mp3."""
+
+    artist: str
+    title: str
+    data: str  # base64
+
+
+class EditSong(BaseModel):
+    """곡을 번호로 고친다. 그림과 mp3는 바꿀 때만 보낸다."""
+
+    title: str
+    artist: str
+    album: str
+    length: str  # 분:초
+    lyrics: str  # 붙여 넣은 원본 가사
+    art: str | None = None  # base64
+    mp3: str | None = None  # base64
+
+
 class NewSong(BaseModel):
     """화면에서 넣는 한 곡. `노래.txt`의 한 줄과 같은 칸이다."""
 
@@ -95,6 +148,20 @@ class NewSong(BaseModel):
     source: str = "애플"
     lyrics: str
     art: str  # base64
+
+
+def _b64(text: str, what: str) -> bytes:
+    try:
+        return base64.b64decode(text, validate=True)
+    except binascii.Error as e:
+        raise Problem(f"{what}를 읽지 못했습니다") from e
+
+
+def _ms(length: str) -> int:
+    m, _, s = length.strip().partition(":")
+    if not (m.isdigit() and s.isdigit() and len(s) == 2 and int(s) < 60):
+        raise Problem("길이는 분:초로 적어 주세요. 예: 3:39")
+    return (int(m) * 60 + int(s)) * 1000
 
 
 def _line(s: NewSong) -> str:
@@ -117,12 +184,26 @@ def _quote(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-# 화면에서 부르는 오래 걸리는 명령. 명령줄의 명령과 같은 함수다
-_JOBS: dict[str, Callable[[cli.Say], int]] = {
-    "add": lambda say: cli._add(None, True, say=say),
-    "lyrics": lambda say: cli._lyrics(say=say),
-    "mp3": lambda say: cli._mp3(say=say),
-    "run": lambda say: cli._run(say=say),
+def _polish_left() -> int:
+    with db.connect() as conn:
+        return polish_left(conn, f"{MODEL} {JUDGE}")
+
+
+# 화면에서 부르는 오래 걸리는 명령의 단계. 명령줄의 명령과 같은 함수다
+_STEPS: dict[str, Callable[[Job], int]] = {
+    "add": lambda job: (job.begin("add"), cli._add(None, True, say=job.say))[1],
+    "lyrics": lambda job: (
+        job.begin("lyrics", _polish_left()),
+        cli._lyrics(say=job.say),
+    )[1],
+    "mp3": lambda job: (job.begin("mp3"), cli._mp3(say=job.say))[1],
+}
+_JOBS: dict[str, tuple[str, ...]] = {
+    "add": ("add",),
+    "lyrics": ("lyrics",),
+    "mp3": ("mp3",),
+    "run": ("add", "lyrics", "mp3"),  # cli._run과 같은 순서
+    "finish": ("lyrics", "mp3"),  # 확인 필요에서 도장을 찍은 뒤
 }
 
 
@@ -166,29 +247,94 @@ def create_app(port: int = PORT) -> FastAPI:
 
     @app.get("/api/status")
     def status() -> dict[str, object]:
+        """보관함 위의 수와 확인 필요 수."""
+
         def read() -> dict[str, object]:
             with db.connect() as conn:
-                row = conn.execute(
-                    "SELECT count(*), count(*) FILTER (WHERE verified_at IS NULL),"
-                    " count(*) FILTER (WHERE lyrics_made IS NULL) FROM track"
-                ).fetchone()
+                row = conn.execute(_STATUS).fetchone()
+                words = len(_unsure_words(conn))
             assert row is not None
-            return {"songs": row[0], "unverified": row[1], "unpolished": row[2]}
+            keys = ("songs", "albums", "artists", "seconds", "unverified", "unpolished")
+            out: dict[str, object] = dict(zip(keys, row, strict=True))
+            out["review"] = int(row[4]) + words
+            return out
 
         return guard(read)
 
     @app.get("/api/songs")
     def songs() -> list[dict[str, object]]:
-        """곡 목록. 볼 것(도장 없음, 다듬지 못함, 판정 모름)이 위로 온다."""
+        """보관함의 곡. 가사는 곡을 열 때 따로 받는다."""
 
         def read() -> list[dict[str, object]]:
             with db.connect() as conn:
                 rows = conn.execute(_SONGS).fetchall()
-            keys = ("id", "title", "artist", "album", "seconds", "source")
-            keys += ("verified", "made", "edits", "unsure", "lyrics", "raw")
+            keys = ("id", "title", "artist", "album", "seconds", "art")
             return [dict(zip(keys, r, strict=True)) for r in rows]
 
         return guard(read)
+
+    @app.get("/api/songs/{track_id}")
+    def song(track_id: int) -> dict[str, object]:
+        def read() -> dict[str, object]:
+            with db.connect() as conn:
+                row = conn.execute(_SONG, (track_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "없는 노래예요")
+            keys = ("id", "title", "artist", "album", "seconds", "art")
+            keys += ("lyrics", "raw", "verified")
+            return dict(zip(keys, row, strict=True))
+
+        return guard(read)
+
+    @app.get("/api/art/{album_id}")
+    def art(album_id: int) -> Response:
+        """앨범아트의 바이트를 그대로 준다. 주소에 지문이 있어 오래 저장해도 된다."""
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT art, art_mime FROM album WHERE album_id = %s", (album_id,)
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "없는 앨범아트")
+        cache = {"Cache-Control": "public, max-age=31536000, immutable"}
+        return Response(bytes(row[0]), media_type=row[1], headers=cache)
+
+    @app.get("/api/review")
+    def review() -> dict[str, object]:
+        """확인 필요: 도장 없는 곡과, 판정이 모름인데 아직 답하지 않은 말."""
+
+        def read() -> dict[str, object]:
+            with db.connect() as conn:
+                rows = conn.execute(_WAITING).fetchall()
+                words = _unsure_words(conn)
+            keys = ("id", "title", "artist", "album", "seconds", "art")
+            return {
+                "songs": [dict(zip(keys, r, strict=True)) for r in rows],
+                "words": words,
+            }
+
+        return guard(read)
+
+    @app.post("/api/review/words")
+    def answer_words(body: Answers) -> dict[str, object]:
+        """모아 둔 답을 한 번에 적는다. 원래대로가 있으면 다시 다듬기는 한 번만."""
+        pairs = golden.read()
+        pairs += [golden.Pair(a.before, a.after, a.right) for a in body.answers]
+        golden.write(pairs)
+        wrong = [a.before for a in body.answers if not a.right]
+        if not wrong:
+            return {"command": None}
+
+        def undo(job: Job) -> int:
+            job.begin("keep")
+            with db.connect() as conn:
+                for word in wrong:
+                    keep_word(conn, word)
+            for step in ("lyrics", "mp3"):
+                if code := _STEPS[step](job):
+                    return code
+            return 0
+
+        return start("undo", undo)
 
     @app.get("/api/unverified")
     def waiting() -> list[dict[str, object]]:
@@ -275,22 +421,6 @@ def create_app(port: int = PORT) -> FastAPI:
     def stamp(body: Numbers) -> dict[str, object]:
         return run_quick(lambda say: cli._verify(body.track_ids, say=say))
 
-    @app.post("/api/keep")
-    def keep(body: Word) -> dict[str, object]:
-        """되돌리기. 그 말을 지키고, 다시 다듬고, mp3를 다시 쓴다."""
-
-        def undo(say: cli.Say) -> int:
-            for step in (
-                lambda: cli._keep(body.word, say=say),
-                lambda: cli._lyrics(say=say),
-                lambda: cli._mp3(say=say),
-            ):
-                if code := step():
-                    return code
-            return 0
-
-        return start("undo", undo)
-
     @app.post("/api/songs")
     def add_one(body: NewSong) -> dict[str, object]:
         """한 곡 넣기. 폴더로 넣는 곡과 같은 함수로 읽고 저장한다."""
@@ -313,7 +443,66 @@ def create_app(port: int = PORT) -> FastAPI:
 
         return guard(write)
 
-    def start(name: str, command: Callable[[cli.Say], int]) -> dict[str, object]:
+    @app.post("/api/songs/{track_id}")
+    def edit(track_id: int, body: EditSong) -> dict[str, object]:
+        """곡을 번호로 고친다. 이름을 고쳐도 같은 곡이고 mp3는 처음 파일을 따라간다."""
+
+        def write() -> dict[str, object]:
+            home = find_home()
+            root = folders(home).raw
+            with db.connect() as conn:
+                row = conn.execute(
+                    "SELECT a.art FROM track t JOIN album a USING (album_id)"
+                    " WHERE track_id = %s",
+                    (track_id,),
+                ).fetchone()
+                if row is None:
+                    raise Problem("없는 노래예요")
+                picture = _b64(body.art, "앨범아트") if body.art else bytes(row[0])
+                if body.mp3:
+                    put_mp3(root, body.artist, body.title, _b64(body.mp3, "mp3"))
+                did = update(
+                    conn,
+                    root,
+                    track_id,
+                    title=body.title,
+                    artist=body.artist,
+                    album=body.album,
+                    duration_ms=_ms(body.length),
+                    source=_source(conn, track_id),
+                    lyrics_raw=body.lyrics,
+                    art=picture,
+                    new_mp3=bool(body.mp3),
+                )
+            backup = db.backup(home).name if did != "그대로" else None
+            return {"did": did, "backup": backup}
+
+        return guard(write)
+
+    @app.post("/api/mp3")
+    def drop_mp3(body: NewMp3) -> dict[str, object]:
+        """놓은 mp3를 가져올 곳의 노래 폴더에 새로 둔다. 있던 파일은 덮지 않는다."""
+
+        def write() -> dict[str, object]:
+            root = folders(find_home()).raw
+            saved = put_mp3(root, body.artist, body.title, _b64(body.data, "mp3"))
+            return {
+                "file": saved.name,
+                "seconds": mp3_length(root, body.artist, body.title),
+            }
+
+        return guard(write)
+
+    @app.post("/api/import")
+    def import_folder(body: Choose) -> dict[str, object]:
+        """폴더째 가져오기: 맥의 창으로 고른 폴더를 가져올 곳으로 두고 끝까지 돌린다."""
+        path = _choose_folder(body.prompt)
+        if path is None:
+            return {"command": None}
+        guard(lambda: set_folders(find_home(), Path(path), folders(find_home()).done))
+        return begin("run")
+
+    def start(name: str, command: Callable[[Job], int]) -> dict[str, object]:
         with lock:
             now = state["job"]
             if now is not None and now.code is None:
@@ -322,7 +511,7 @@ def create_app(port: int = PORT) -> FastAPI:
 
         def work() -> None:
             try:
-                job.code = command(job.say)
+                job.code = command(job)
             except (NoHome, Problem, FileNotFoundError, db.DbProblem) as e:
                 job.say(f"✕ {e}")
                 job.code = 1
@@ -338,12 +527,17 @@ def create_app(port: int = PORT) -> FastAPI:
     def begin(name: str) -> dict[str, object]:
         if name not in _JOBS:
             raise HTTPException(404, f"없는 명령: {name}")
-        return start(name, _JOBS[name])
+
+        def run(job: Job) -> int:
+            codes = [_STEPS[step](job) for step in _JOBS[name]]
+            return 1 if any(codes) else 0
+
+        return start(name, run)
 
     @app.get("/api/jobs/current")
     def current() -> dict[str, object] | None:
         job = state["job"]
-        return None if job is None else job.__dict__
+        return None if job is None else job.view()
 
     if SCREEN.is_dir():
         app.mount("/assets", StaticFiles(directory=SCREEN / "assets"), "assets")
@@ -355,19 +549,64 @@ def create_app(port: int = PORT) -> FastAPI:
     return app
 
 
-_SONGS = """
-SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, t.source,
-       t.verified_at IS NOT NULL, t.lyrics_made IS NOT NULL,
-       count(e.*) FILTER (WHERE e.applied),
-       count(e.*) FILTER (WHERE e.applied AND e.verdict = '모름'),
-       t.lyrics, t.lyrics_raw
-FROM track t JOIN album a USING (album_id)
-LEFT JOIN lyrics_edit e USING (track_id)
-GROUP BY t.track_id, a.title
-ORDER BY (t.verified_at IS NULL OR t.lyrics_made IS NULL
-          OR count(e.*) FILTER (WHERE e.applied AND e.verdict = '모름') > 0) DESC,
-         t.track_id
+_ART = "'/api/art/' || a.album_id || '?v=' || left(encode(a.art_sha256, 'hex'), 12)"
+
+_STATUS = """
+SELECT count(*), count(DISTINCT album_id), count(DISTINCT lower(artist)),
+       coalesce(sum(duration_ms) / 1000, 0),
+       count(*) FILTER (WHERE verified_at IS NULL),
+       count(*) FILTER (WHERE lyrics_made IS NULL)
+FROM track
 """
+
+_SONGS = f"""
+SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, {_ART}
+FROM track t JOIN album a USING (album_id)
+ORDER BY t.title COLLATE "C", t.track_id
+"""
+
+_SONG = f"""
+SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, {_ART},
+       t.lyrics, t.lyrics_raw, t.verified_at IS NOT NULL
+FROM track t JOIN album a USING (album_id)
+WHERE t.track_id = %s
+"""
+
+_WAITING = f"""
+SELECT t.track_id, t.title, t.artist, a.title, t.duration_ms / 1000, {_ART}
+FROM track t JOIN album a USING (album_id)
+WHERE t.verified_at IS NULL ORDER BY t.track_id
+"""
+
+_UNSURE = """
+SELECT e.before, e.after, split_part(t.lyrics, E'\\n', e.line_no),
+       t.artist || ' · ' || t.title
+FROM lyrics_edit e JOIN track t USING (track_id)
+WHERE e.applied AND e.verdict = '모름'
+ORDER BY t.track_id, e.line_no
+"""
+
+
+def _unsure_words(conn: psycopg.Connection) -> list[dict[str, str]]:
+    """판정자가 모른다고 한 말 가운데 골든셋에 답이 없는 것. 같은 짝은 한 번만."""
+    known = {(p.before, p.after) for p in golden.read()}
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    for before, after, line, where in conn.execute(_UNSURE).fetchall():
+        if (before, after) not in known and (before, after) not in seen:
+            seen[before, after] = {
+                "before": before,
+                "after": after,
+                "line": line,
+                "where": where,
+            }
+    return list(seen.values())
+
+
+def _source(conn: psycopg.Connection, track_id: int) -> str:
+    row = conn.execute(
+        "SELECT source FROM track WHERE track_id = %s", (track_id,)
+    ).fetchone()
+    return row[0] if row else "애플"
 
 
 def serve(port: int = PORT) -> None:
