@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Logo } from "../App";
-import { type Answer, api, type Detail, type Song, type Word } from "../api";
+import { api, type Detail, type Song, type Word } from "../api";
 import { clock } from "../lyrics";
+import { Outbox } from "../outbox";
 
 type Item = { kind: "song"; song: Song } | { kind: "word"; word: Word };
 
@@ -16,8 +17,7 @@ export function Review({
 	const [items, setItems] = useState<Item[] | null>(null);
 	const [at, setAt] = useState(0);
 	const [error, setError] = useState("");
-	const answers = useRef<Answer[]>([]);
-	const stamped = useRef(false);
+	const box = useRef(new Outbox());
 
 	useEffect(() => {
 		api.review().then(
@@ -30,29 +30,24 @@ export function Review({
 		);
 	}, []);
 
-	// 모은 답을 보내고, 도장을 찍은 곡이 있으면 가사부터 mp3까지 한 번 돌린다
-	const flush = async (): Promise<string | null> => {
-		const sent = answers.current;
-		answers.current = [];
-		let command: string | null = null;
-		if (sent.length) command = (await api.answer(sent)).command;
-		if (stamped.current && !command) {
-			stamped.current = false;
-			command = (await api.start("finish").catch(() => ({ command: null })))
-				.command;
-		}
-		return command;
-	};
+	// 모은 답을 보낸다. 서버가 받은 것만 지우고, 도장을 찍은 곡이 있으면 가사부터 mp3까지 한 번 돌린다
+	const flush = () =>
+		box.current.send(
+			async (answers) => (await api.answer(answers)).command,
+			async () => (await api.start("finish")).command,
+		);
 	const leave = async () => {
 		try {
 			onLeave(await flush());
 		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
+			setError(
+				`답을 아직 보내지 못했어요. ${e instanceof Error ? e.message : String(e)} 조금 뒤에 다시 눌러 주세요.`,
+			);
 		}
 	};
 	const flushRef = useRef(flush);
 	flushRef.current = flush;
-	// 다른 화면으로 나가도 모은 답은 버리지 않는다
+	// 다른 화면으로 나가도 모은 답을 보내 본다. 실패하면 서버에 적히지 않아 다음에 다시 묻는다
 	useEffect(
 		() => () => {
 			flushRef.current().catch(() => {});
@@ -60,7 +55,8 @@ export function Review({
 		[],
 	);
 
-	if (error) return <main className="review error">{error}</main>;
+	if (error && items === null)
+		return <main className="review error">{error}</main>;
 	if (items === null)
 		return <main className="review muted">불러오고 있어요</main>;
 	const now = items[at];
@@ -80,6 +76,11 @@ export function Review({
 	}
 	return (
 		<main className="review">
+			{error && (
+				<p className="error" role="alert">
+					{error}
+				</p>
+			)}
 			<div className="card ask">
 				{now.kind === "song" ? (
 					<>
@@ -103,9 +104,12 @@ export function Review({
 								type="button"
 								className="button secondary large"
 								onClick={async () => {
-									const detail = await api.song(now.song.id);
-									if (answers.current.length) await flush();
-									onEdit(detail);
+									// 모은 답은 이 화면을 떠날 때 보낸다
+									try {
+										onEdit(await api.song(now.song.id));
+									} catch (e) {
+										setError(e instanceof Error ? e.message : String(e));
+									}
 								}}
 							>
 								고치기
@@ -116,7 +120,7 @@ export function Review({
 								onClick={async () => {
 									try {
 										await api.verify([now.song.id]);
-										stamped.current = true;
+										box.current.stamp();
 										next();
 									} catch (e) {
 										setError(e instanceof Error ? e.message : String(e));
@@ -156,7 +160,7 @@ export function Review({
 								type="button"
 								className="button secondary large"
 								onClick={() => {
-									answers.current.push({ ...now.word, right: false });
+									box.current.add({ ...now.word, right: false });
 									next();
 								}}
 							>
@@ -166,7 +170,7 @@ export function Review({
 								type="button"
 								className="button primary large"
 								onClick={() => {
-									answers.current.push({ ...now.word, right: true });
+									box.current.add({ ...now.word, right: true });
 									next();
 								}}
 							>

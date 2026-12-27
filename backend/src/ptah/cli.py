@@ -260,30 +260,45 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "up":
             return _up()
-        if args.command == "add":
-            return _add(args.folder, args.write)
-        if args.command == "label":
-            return _label(args.count)
-        if args.command == "golden":
-            return _golden()
-        if args.command == "unverified":
-            return _unverified()
-        if args.command == "verify":
-            return _verify(args.track_ids)
-        if args.command == "mp3":
-            return _mp3()
-        if args.command == "run":
-            return _run()
-        if args.command == "folders":
-            return _folders(args.paths)
-        if args.command == "changes":
-            return _changes()
-        if args.command == "keep":
-            return _keep(args.word)
-        return _lyrics(args.limit)
-    except (NoHome, Problem, FileNotFoundError, db.DbProblem) as e:
+        if args.command in _CHANGES_SONGS and (args.command != "add" or args.write):
+            with db.one_at_a_time(f"명령줄의 {args.command}"):
+                return _changing(args)
+        return _reading(args)
+    except (NoHome, Problem, FileNotFoundError, db.DbProblem, db.Busy) as e:
         print(f"✕ {e}")
         return 1
+
+
+# 곡을 바꾸는 명령. 화면 서버의 일과 겹쳐 돌지 않게 차례를 잡는다(db.take_turn)
+_CHANGES_SONGS = ("add", "lyrics", "mp3", "run", "keep")
+
+
+def _changing(args: argparse.Namespace) -> int:
+    if args.command == "add":
+        return _add(args.folder, args.write)
+    if args.command == "mp3":
+        return _mp3()
+    if args.command == "run":
+        return _run()
+    if args.command == "keep":
+        return _keep(args.word)
+    return _lyrics(args.limit)
+
+
+def _reading(args: argparse.Namespace) -> int:
+    if args.command == "add":
+        return _add(args.folder, args.write)
+    if args.command == "label":
+        return _label(args.count)
+    if args.command == "golden":
+        return _golden()
+    if args.command == "unverified":
+        return _unverified()
+    if args.command == "verify":
+        return _verify(args.track_ids)
+    if args.command == "folders":
+        return _folders(args.paths)
+    return _changes()
 
 
 if __name__ == "__main__":

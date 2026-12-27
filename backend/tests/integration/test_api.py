@@ -2,6 +2,7 @@
 
 import base64
 import shutil
+import threading
 import time
 from contextlib import nullcontext
 
@@ -262,3 +263,36 @@ def test_progress_counts_songs_in_human_steps():
     job.say("모름  웬지 → 왠지  (가 - 나)")
     assert (job.stage, job.done) == ("judge", 1)
     assert job.view()["problems"] == ["다 - 라: 줄 수가 다릅니다"]
+
+
+def test_answers_are_not_written_when_busy(ssd, client, monkeypatch, tmp_path):
+    """다른 일이 돌아 거절되면 답도 적지 않는다. 그래야 다시 묻고 되돌릴 수 있다."""
+    path = tmp_path / "words.tsv"
+    monkeypatch.setattr(api.golden.read, "__defaults__", (path,))
+    monkeypatch.setattr(api.golden.write, "__defaults__", (path,))
+    gate = threading.Event()
+    monkeypatch.setitem(api._STEPS, "mp3", lambda job: (gate.wait(5), 0)[1])
+    assert client.post("/api/jobs/mp3", json={}).json() == {"command": "mp3"}
+    answers = [{"before": "웬지", "after": "왠지", "right": False}]
+    refused = client.post("/api/review/words", json={"answers": answers})
+    gate.set()
+    wait(client)
+    assert refused.status_code == 409
+    assert not path.exists() or path.read_text("utf-8") == ""
+
+
+def test_terminal_and_screen_never_run_together(ssd, client, monkeypatch):
+    """명령줄에서 돌린 일도 서버가 알고 거절한다. 거꾸로도 같다."""
+    with db.one_at_a_time("명령줄의 lyrics"):
+        refused = client.post("/api/jobs/mp3", json={})
+        assert refused.status_code == 409
+        assert "명령줄의 lyrics" in refused.json()["detail"]
+    gate = threading.Event()
+    monkeypatch.setitem(api._STEPS, "mp3", lambda job: (gate.wait(5), 0)[1])
+    assert client.post("/api/jobs/mp3", json={}).json() == {"command": "mp3"}
+    with pytest.raises(db.Busy), db.one_at_a_time("명령줄의 lyrics"):
+        pass
+    gate.set()
+    wait(client)
+    with db.one_at_a_time("명령줄의 lyrics"):  # 끝나면 다시 쓸 수 있다
+        pass
