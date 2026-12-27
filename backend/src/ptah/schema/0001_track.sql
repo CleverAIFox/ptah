@@ -12,7 +12,7 @@ CREATE DOMAIN clean_name AS text
 -- 앨범은 "이름과 그림이 둘 다 같으면 같은 앨범"으로 본다.
 -- 이름만 같은 다른 앨범은 그림이 달라 따로 들어간다.
 CREATE TABLE album (
-  album_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  album_id   bigint PRIMARY KEY DEFAULT 0,  -- 트리거가 빈 번호부터 준다
   title      clean_name NOT NULL,
   art        bytea NOT NULL,              -- 받은 바이트 그대로
   art_sha256 bytea GENERATED ALWAYS AS (sha256(art)) STORED,
@@ -24,7 +24,7 @@ CREATE TABLE album (
 );
 
 CREATE TABLE track (
-  track_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  track_id     bigint PRIMARY KEY DEFAULT 0,  -- 뜻 없는 번호. 트리거가 빈 번호부터 준다
   album_id     bigint NOT NULL REFERENCES album ON DELETE RESTRICT,
   title        clean_name NOT NULL,
   artist       clean_name NOT NULL,       -- 여러 명이어도 출처 표기 그대로 한 문자열
@@ -33,6 +33,7 @@ CREATE TABLE track (
   lyrics_raw   text NOT NULL,             -- 붙여 넣은 원본. 규칙이 바뀌면 여기서 다시 만든다. 빈 글이면 연주곡
   lyrics       text NOT NULL,             -- mp3에 들어갈 가사
   lyrics_made  text,                      -- 무엇으로 다듬었나(규칙 판, 교정 판, 모델). 비어 있으면 아직
+  verified_at  timestamptz,               -- 정답과 견줘 확인한 때. 비어 있으면 가사와 mp3로 넘어가지 않는다
   created_at   timestamptz NOT NULL DEFAULT now(),
   updated_at   timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT lyrics_is_clean CHECK (
@@ -56,7 +57,8 @@ CREATE TABLE lyrics_edit (
   line_no  integer NOT NULL,
   before   text NOT NULL,
   after    text NOT NULL,
-  applied  boolean NOT NULL               -- false면 모델이 고치려 했지만 코드가 막은 것
+  applied  boolean NOT NULL,              -- false면 코드가 막았거나 판정자가 되돌린 것
+  verdict  text CHECK (verdict IN ('맞음', '틀림', '모름'))  -- 비어 있으면 아직 판정 전
 );
 CREATE INDEX lyrics_edit_track_id ON lyrics_edit (track_id);
 
@@ -68,12 +70,29 @@ BEGIN NEW.updated_at := now(); RETURN NEW; END $$;
 CREATE TRIGGER track_touch BEFORE UPDATE ON track
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 
+-- 표기를 고치면 확인 도장을 지운다. 어느 길로 고쳐도 빠지지 않게 DB가 한다
+CREATE FUNCTION clear_verified() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN NEW.verified_at := NULL; RETURN NEW; END $$;
+CREATE TRIGGER track_clear_verified BEFORE UPDATE ON track
+  FOR EACH ROW WHEN (
+    (OLD.title, OLD.artist, OLD.album_id, OLD.duration_ms, OLD.source)
+    IS DISTINCT FROM
+    (NEW.title, NEW.artist, NEW.album_id, NEW.duration_ms, NEW.source)
+  ) EXECUTE FUNCTION clear_verified();
 
--- 애플 표기 대조 결과. checked는 견줄 때의 네 칸이라, 표기를 고치면 달라져 다시 본다
-CREATE TABLE apple_check (
-  track_id   bigint PRIMARY KEY REFERENCES track ON DELETE CASCADE,
-  checked    text NOT NULL,
-  notes      text[] NOT NULL,             -- 비어 있으면 맞음
-  seen       boolean NOT NULL DEFAULT false,
-  checked_at timestamptz NOT NULL DEFAULT now()
-);
+-- 번호는 1부터 빈틈없이. 지워진 번호가 있으면 그것부터 다시 쓴다.
+-- 두 곳에서 한꺼번에 넣어도 같은 번호를 받지 않게 표를 잠근다(읽기는 막지 않는다)
+CREATE FUNCTION lowest_free_number() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE free bigint;
+BEGIN
+  EXECUTE format('LOCK TABLE %I IN SHARE ROW EXCLUSIVE MODE', TG_TABLE_NAME);
+  EXECUTE format(
+    'SELECT min(n) FROM generate_series(1, (SELECT count(*) + 1 FROM %1$I)) n
+     WHERE NOT EXISTS (SELECT 1 FROM %1$I WHERE %2$I = n)',
+    TG_TABLE_NAME, TG_ARGV[0]) INTO free;
+  RETURN jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[0], free));
+END $$;
+CREATE TRIGGER album_number BEFORE INSERT ON album
+  FOR EACH ROW EXECUTE FUNCTION lowest_free_number('album_id');
+CREATE TRIGGER track_number BEFORE INSERT ON track
+  FOR EACH ROW EXECUTE FUNCTION lowest_free_number('track_id');
