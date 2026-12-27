@@ -146,6 +146,10 @@ def main() -> int:
         "CFBundleDisplayName": "Ptah",
         "NSHumanReadableCopyright": "MIT",
         "LSMinimumSystemVersion": "13.0",
+        # 처음 SSD를 열 때 macOS가 묻는 창에 보일 까닭
+        "NSRemovableVolumesUsageDescription": (
+            "외장 SSD의 노래raw를 읽고, 완성된 mp3와 백업을 SSD에 씁니다."
+        ),
     }
     info.write_bytes(plistlib.dumps(plist))
     # 서명 없이 만든 앱도 묶음째 임시 서명(ad-hoc)을 해야 애플 실리콘에서 열린다
