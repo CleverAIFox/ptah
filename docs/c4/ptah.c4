@@ -8,13 +8,16 @@ specification {
 
 model {
   owner = person '사용자' {
-    description '노래raw를 채우고, 볼 것을 고치고, 이상한 수정을 되돌린다'
+    description '노래raw를 채우고, 볼 것을 고치고, 이상한 수정을 되돌리고, 골든셋에 답한다'
   }
   ptah = system 'Ptah' {
-    description '등록, 다듬기, 편집, 검사, 백업(맥북)'
+    description '등록, 확인, 다듬기, 판정, 편집, 검사, 백업(맥북)'
   }
   gemma = system 'Gemma 4 12B(Ollama)' {
-    description '가사의 줄 나누기와 맞춤법. 쓰는 동안만 켠다'
+    description '가사의 틀린 글자. 쓰는 동안만 켠다'
+  }
+  judge = system 'gpt-oss-20b(Ollama)' {
+    description 'Gemma가 고친 말의 판정. Gemma가 내려간 뒤에 켠다'
   }
   db = store 'PostgreSQL' {
     description '곡 정보, 가사, 앨범아트의 원본(OrbStack)'
@@ -30,6 +33,7 @@ model {
   owner -> ptah '볼 것 고치기, 되돌리기'
   ptah -> ssd '읽기, 완성본과 백업 쓰기'
   ptah -> gemma '가사'
+  ptah -> judge '고친 말'
   ptah -> db '읽고 쓰기'
   ssd -> itunes '꽂아서 동기화'
 }
