@@ -6,7 +6,7 @@ import time
 from contextlib import nullcontext
 
 import pytest
-from fakes import JPEG, spelling
+from fakes import JPEG, mp3, spelling
 from fastapi.testclient import TestClient
 
 from ptah import api, cli, db
@@ -118,23 +118,61 @@ def test_one_button_runs_to_the_end(ssd, box, client, monkeypatch, stamped):
     shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
     assert client.post("/api/jobs/run", json={}).status_code == 200
     job = wait(client)
-    assert job["code"] == 0 and "만듦 1" in "\n".join(job["lines"])
+    assert job["code"] == 0 and job["problems"] == [] and "lines" not in job
     assert (ssd / "노래" / "Crush-가끔.mp3").is_file()
     assert client.post("/api/jobs/없는것", json={}).status_code == 404
     edits = client.get("/api/songs/1/edits")
     assert edits.status_code == 200 and isinstance(edits.json(), list)
 
 
-def test_songs_needing_a_look_come_first(ssd, box, client):
+def test_library_counts_and_art(ssd, box, client):
     shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
     cli.main(["add", "--write"])
     [song] = client.get("/api/songs").json()
-    assert song["verified"] is False and song["title"] == "가끔"
+    assert song["title"] == "가끔" and "lyrics" not in song
     assert client.get("/api/status").json() == {
         "songs": 1,
+        "albums": 1,
+        "artists": 1,
+        "seconds": 263,
         "unverified": 1,
         "unpolished": 1,
+        "review": 1,
     }
+    got = client.get(song["art"])
+    assert got.content == JPEG and got.headers["content-type"] == "image/jpeg"
+    assert "immutable" in got.headers["cache-control"]
+    detail = client.get(f"/api/songs/{song['id']}").json()
+    assert detail["raw"] == "첫 줄\n둘째 줄" and detail["verified"] is False
+    assert client.get("/api/review").json()["songs"][0]["id"] == song["id"]
+
+
+def test_edit_by_number_keeps_one_song(ssd, box, client):
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    cli.main(["add", "--write"])
+    body = {"title": "가끔은", "artist": "Crush", "album": "가끔 - Single"}
+    body |= {"length": "4:23", "lyrics": "첫 줄"}
+    assert client.post("/api/songs/1", json=body).json()["did"] == "고침"
+    assert [s["title"] for s in client.get("/api/songs").json()] == ["가끔은"]
+    got = client.post("/api/songs/1", json=body | {"length": "4:30"})
+    assert got.status_code == 400 and "초 다릅니다" in got.json()["detail"]
+    assert client.post("/api/songs/9", json=body).status_code == 400
+
+
+def test_dropped_mp3_never_overwrites(ssd, box, client):
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+    data = base64.b64encode(mp3(200)).decode()
+    got = client.post(
+        "/api/mp3", json={"artist": "아이유", "title": "밤편지", "data": data}
+    )
+    assert (
+        got.json()["file"] == "아이유-밤편지.mp3"
+        and round(got.json()["seconds"]) == 200
+    )
+    again = client.post(
+        "/api/mp3", json={"artist": "Crush", "title": "가끔", "data": data}
+    )
+    assert again.status_code == 400 and "이미 있습니다" in again.json()["detail"]
 
 
 def wait(client):
@@ -165,27 +203,62 @@ def test_label_from_screen_goes_to_golden(ssd, client, tmp_path, monkeypatch):
     assert path.read_text("utf-8") == "몇일\t며칠\t맞음\n"
 
 
-def test_one_undo_brings_the_word_back_and_rewrites_the_mp3(
-    ssd, box, client, monkeypatch, stamped
+def test_answers_are_collected_and_run_once(
+    ssd, box, client, monkeypatch, stamped, tmp_path
 ):
     from mutagen.id3 import ID3
 
+    path = tmp_path / "words.tsv"
+    monkeypatch.setattr(api.golden.read, "__defaults__", (path,))
+    monkeypatch.setattr(api.golden.write, "__defaults__", (path,))
     monkeypatch.setattr(cli, "serving", nullcontext)
-    monkeypatch.setattr(cli, "ask_gemma", lambda: spelling(("웬지", "왠지")))
-    monkeypatch.setattr(cli, "ask_judge", lambda: lambda before, after, line: "맞음")
+    fixes = (("웬지", "왠지"), ("할께", "할게"))
+    monkeypatch.setattr(cli, "ask_gemma", lambda: spelling(*fixes))
+    monkeypatch.setattr(cli, "ask_judge", lambda: lambda before, after, line: "모름")
     shutil.copytree(
-        box(words="오늘은 웬지 좋아\n내가 먼저 갈게"),
+        box(words="오늘은 웬지 좋아\n내가 먼저 할께"),
         ssd / "노래raw",
         ignore=lambda *_: ["SSD"],
     )
     client.post("/api/jobs/run", json={})
-    assert wait(client)["code"] == 0
+    job = wait(client)
+    assert job["code"] == 0 and job["stage"] == "mp3"
     song = ssd / "노래" / "Crush-가끔.mp3"
     assert "오늘은 왠지 좋아" in ID3(song).getall("USLT")[0].text
+    words = client.get("/api/review").json()["words"]
+    assert [(w["before"], w["after"]) for w in words] == [
+        ("웬지", "왠지"),
+        ("할께", "할게"),
+    ]
+    assert (
+        words[0]["line"] == "오늘은 왠지 좋아"
+        and client.get("/api/status").json()["review"] == 2
+    )
 
-    client.post("/api/keep", json={"word": "웬지"})
+    answers = [
+        {"before": "웬지", "after": "왠지", "right": False},
+        {"before": "할께", "after": "할게", "right": True},
+    ]
+    assert client.post("/api/review/words", json={"answers": answers}).json() == {
+        "command": "undo"
+    }
     job = wait(client)
     assert job["command"] == "undo" and job["code"] == 0
     assert "오늘은 웬지 좋아" in ID3(song).getall("USLT")[0].text
-    [edit] = client.get("/api/songs/1/edits").json()
-    assert edit["before"] == "웬지" and edit["applied"] is False
+    assert "내가 먼저 할게" in ID3(song).getall("USLT")[0].text
+    assert path.read_text("utf-8") == "웬지\t왠지\t틀림\n할께\t할게\t맞음\n"
+    assert client.get("/api/review").json()["words"] == []
+    right_only = [{"before": "a", "after": "b", "right": True}]
+    got = client.post("/api/review/words", json={"answers": right_only})
+    assert got.json() == {"command": None}
+
+
+def test_progress_counts_songs_in_human_steps():
+    job = api.Job("run")
+    job.begin("lyrics", 3)
+    for line in ("✓ 가 - 나", "✕ 다 - 라: 줄 수가 다릅니다", "✓ 마 - 바"):
+        job.say(line)
+    assert (job.stage, job.done, job.total) == ("lyrics", 3, 3)
+    job.say("모름  웬지 → 왠지  (가 - 나)")
+    assert (job.stage, job.done) == ("judge", 1)
+    assert job.view()["problems"] == ["다 - 라: 줄 수가 다릅니다"]
