@@ -101,9 +101,13 @@ def _one(paths: list[Path], what: str) -> Path:
     return paths[0]
 
 
-def _check_mp3(e: Entry, mp3s: dict[str, list[Path]]) -> None:
-    """`<아티스트>-<곡명>.mp3`가 하나 있고 길이 차이가 1초 미만인지 본다."""
-    full = key(f"{e.artist}-{e.title}")
+def _check_mp3(e: Entry, mp3s: dict[str, list[Path]], raw_key: str = "") -> None:
+    """mp3가 하나 있고 길이 차이가 1초 미만인지 본다.
+
+    raw_key가 없으면 `<아티스트>-<곡명>.mp3`로 찾는다. 화면에서 이름을 고친 곡은
+    처음 넣을 때의 이름(raw_key)으로 찾는다.
+    """
+    full = raw_key or key(f"{e.artist}-{e.title}")
     if full not in mp3s:
         raise Problem(f"mp3가 없습니다: {e.artist}-{e.title}.mp3")
     mp3 = _one(mp3s[full], "mp3")
@@ -114,6 +118,35 @@ def _check_mp3(e: Entry, mp3s: dict[str, list[Path]]) -> None:
     gap = abs(actual - e.duration_ms / 1000)
     if gap >= LENGTH_LIMIT_SEC:
         raise Problem(f"적은 길이와 mp3 길이가 {gap:.1f}초 다릅니다")
+
+
+def check_mp3(root: Path, e: Entry, raw_key: str = "") -> None:
+    """가져올 곳의 `노래` 폴더에서 이 곡의 mp3를 찾아 길이를 본다."""
+    _check_mp3(e, _index(child(root, "노래"), {".mp3"}), raw_key)
+
+
+def put_mp3(root: Path, artist: str, title: str, data: bytes) -> Path:
+    """화면에서 놓은 mp3를 `노래/<아티스트>-<곡명>.mp3`로 새로 저장한다.
+
+    이미 있는 파일은 덮어쓰지 않는다. 있던 파일은 읽기만 한다는 규칙을 지킨다.
+    """
+    from .mp3 import file_name
+
+    folder = child(root, "노래")
+    name = file_name(artist, title)
+    folder.mkdir(exist_ok=True)
+    if key(name.removesuffix(".mp3")) in _index(folder, {".mp3"}):
+        raise Problem(f"같은 이름의 mp3가 이미 있습니다: {name}")
+    part = folder / f".{name}.part"
+    part.write_bytes(data)
+    try:
+        MP3(part)
+    except HeaderNotFoundError:
+        part.unlink()
+        raise Problem("mp3로 읽을 수 없는 파일입니다") from None
+    target = folder / name
+    part.rename(target)
+    return target
 
 
 def mp3_length(root: Path, artist: str, title: str) -> float | None:

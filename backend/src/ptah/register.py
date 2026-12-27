@@ -4,10 +4,11 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import psycopg
 
-from .inbox import Song
+from .inbox import Entry, Problem, Song, check_mp3, key
 from .judge import JUDGE_VERSION
 from .layout import LAYOUT_VERSION
 from .lyrics import RULE_VERSION, normalize
@@ -28,10 +29,15 @@ WHERE lower(artist) = lower(%(artist)s) AND lower(title) = lower(%(title)s)
 
 _ADD_TRACK = """
 INSERT INTO track
-  (album_id, title, artist, duration_ms, source, lyrics_raw, lyrics)
+  (album_id, title, artist, duration_ms, source, lyrics_raw, lyrics, raw_key)
 VALUES
   (%(album_id)s, %(title)s, %(artist)s, %(duration_ms)s, %(source)s,
-   %(raw)s, %(lyrics)s)
+   %(raw)s, %(lyrics)s, %(raw_key)s)
+"""
+
+# 화면에서 이름을 고친 곡. 처음 넣을 때의 mp3 이름으로 찾는다
+_FIND_RENAMED = """
+SELECT track_id FROM track WHERE raw_key = %s
 """
 
 # 값이 하나도 바뀌지 않으면 건너뛴다
@@ -108,9 +114,75 @@ def save(conn: psycopg.Connection, song: Song) -> str:
         }
         old = conn.execute(_FIND_TRACK, names).fetchone()
         if old is None:
-            conn.execute(_ADD_TRACK, values)
+            raw_key = key(f"{e.artist}-{e.title}")
+            if conn.execute(_FIND_RENAMED, (raw_key,)).fetchone():
+                conn.execute(_ORPHANS)
+                return "그대로"  # 화면에서 고친 값이 노래.txt보다 앞선다
+            conn.execute(_ADD_TRACK, {**values, "raw_key": raw_key})
             return "새로 넣음"
         done = conn.execute(_CHANGE_TRACK, {**values, "track_id": old[0]})
+        conn.execute(_ORPHANS)
+    return "고침" if done.rowcount else "그대로"
+
+
+def update(
+    conn: psycopg.Connection,
+    root: Path,
+    track_id: int,
+    *,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: int,
+    source: str,
+    lyrics_raw: str,
+    art: bytes,
+    new_mp3: bool = False,
+) -> str:
+    """곡을 번호로 고친다. 고침이나 그대로를 돌려준다.
+
+    이름을 고쳐도 같은 곡이다. mp3는 처음 넣을 때의 이름(raw_key)으로 찾아 길이를 본다.
+    new_mp3면 새 이름의 mp3를 막 놓은 것이라 그 이름으로 바꿔 찾는다.
+
+    Raises:
+        Problem: 없는 번호, 길이가 1초 이상 다름, mp3가 없음.
+    """
+    row = conn.execute(
+        "SELECT coalesce(raw_key, lower(artist || '-' || title)) FROM track"
+        " WHERE track_id = %s",
+        (track_id,),
+    ).fetchone()
+    if row is None:
+        raise Problem(f"없는 곡입니다: {track_id}")
+    raw_key = key(f"{artist}-{title}") if new_mp3 else key(row[0])
+    e = Entry(0, title, artist, album, duration_ms, source)
+    check_mp3(root, e, raw_key)
+    if not art:
+        raise Problem("앨범아트가 없습니다")
+    raw = lyrics_raw.replace("\x00", "")
+    picture = {"title": album, "art": art}
+    with conn.transaction():
+        found = (
+            conn.execute(_FIND_ALBUM, picture).fetchone()
+            or conn.execute(_ADD_ALBUM, picture).fetchone()
+        )
+        assert found is not None
+        values = {
+            "track_id": track_id,
+            "album_id": found[0],
+            "title": title,
+            "artist": artist,
+            "duration_ms": duration_ms,
+            "source": source,
+            "raw": raw,
+            "lyrics": normalize(raw),
+        }
+        done = conn.execute(_CHANGE_TRACK, values)
+        conn.execute(
+            "UPDATE track SET raw_key = %s WHERE track_id = %s"
+            " AND raw_key IS DISTINCT FROM %s",
+            (raw_key, track_id, raw_key),
+        )
         conn.execute(_ORPHANS)
     return "고침" if done.rowcount else "그대로"
 

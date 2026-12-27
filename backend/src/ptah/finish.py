@@ -12,7 +12,8 @@ from .home import Folders, child
 from .inbox import key
 
 _READY = """
-SELECT t.title, t.artist, a.title, t.lyrics, a.art, a.art_mime
+SELECT t.track_id, t.title, t.artist, a.title, t.lyrics, a.art, a.art_mime,
+       t.raw_key, t.done_name
 FROM track t JOIN album a USING (album_id)
 WHERE t.verified_at IS NOT NULL AND t.lyrics_made IS NOT NULL
   AND NOT EXISTS (
@@ -51,14 +52,32 @@ def finish_all(conn: psycopg.Connection, where: Folders) -> Iterator[Made]:
     # 앨범아트가 커서 한꺼번에 올리지 않는다
     with conn.transaction(), conn.cursor(name="ready") as rows:
         rows.itersize = 20
-        for title, artist, album, lyrics, art, mime in rows.execute(_READY):
+        for (
+            track_id,
+            title,
+            artist,
+            album,
+            lyrics,
+            art,
+            mime,
+            raw_key,
+            done_name,
+        ) in rows.execute(_READY):
             tags = mp3.Tags(title, artist, album, lyrics, bytes(art), mime)
             name = mp3.file_name(artist, title)
             same = key(name.removesuffix(".mp3"))
-            raw, old = raws.get(same), done.get(same)
+            raw = raws.get(raw_key or same)
+            # 화면에서 이름을 고친 곡은 마지막으로 쓴 이름의 파일을 새 이름으로 옮긴다
+            last = key(done_name.removesuffix(".mp3")) if done_name else same
+            old = done.get(last) or done.get(same)
             target = where.done / name
             if old and unicodedata.normalize("NFC", old.name) != name:
-                old = old.rename(target)  # 띄어쓰기나 대소문자만 바뀐 이름
+                if key(old.stem) != same and target.exists():
+                    yield Made(
+                        name, "실패", [f"같은 이름의 파일이 이미 있습니다: {name}"]
+                    )
+                    continue
+                old = old.rename(target)
             source = raw or old
             if source is None:
                 yield Made(name, "실패", ["mp3가 없습니다"])
@@ -68,13 +87,24 @@ def finish_all(conn: psycopg.Connection, where: Folders) -> Iterator[Made]:
                     raw is None or mp3.sound_size(raw) == mp3.sound_size(old)
                 )
                 if old and same_sound and not mp3.check(old, tags):
+                    _remember(conn, track_id, done_name, name)
                     yield Made(name, "그대로")
                     continue
                 target = old or target
                 mp3.make(source, target, tags)
+                _remember(conn, track_id, done_name, name)
                 yield Made(name, "고침" if old else "만듦", mp3.notes(target))
             except mp3.BadMp3 as e:
                 yield Made(name, "실패", [str(e)])
+
+
+def _remember(
+    conn: psycopg.Connection, track_id: int, was: str | None, name: str
+) -> None:
+    if was != name:
+        conn.execute(
+            "UPDATE track SET done_name = %s WHERE track_id = %s", (name, track_id)
+        )
 
 
 def strangers(conn: psycopg.Connection, where: Folders) -> list[str]:
