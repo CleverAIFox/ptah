@@ -1,0 +1,42 @@
+// Ptah의 큰 그림. CI가 그림으로 만들어 GitHub Pages에 올린다(생성물은 커밋하지 않는다).
+// 식별자는 영문만 된다. 한글은 따옴표 안의 이름과 설명에 쓴다.
+specification {
+  element person
+  element system
+  element store
+}
+
+model {
+  owner = person '사용자' {
+    description '노래raw를 채우고, 볼 것을 고치고, 이상한 수정을 되돌린다'
+  }
+  ptah = system 'Ptah' {
+    description '등록, 다듬기, 편집, 검사, 백업(맥북)'
+  }
+  gemma = system 'Gemma 4 12B(Ollama)' {
+    description '가사의 줄 나누기와 맞춤법. 쓰는 동안만 켠다'
+  }
+  db = store 'PostgreSQL' {
+    description '곡 정보, 가사, 앨범아트의 원본(OrbStack)'
+  }
+  ssd = store '외장 SSD' {
+    description '노래raw, 완성된 mp3, DB 백업'
+  }
+  itunes = system 'iTunes' {
+    description '윈도우 노트북. 아이폰 동기화만'
+  }
+
+  owner -> ssd '노래raw에 넣음'
+  owner -> ptah '볼 것 고치기, 되돌리기'
+  ptah -> ssd '읽기, 완성본과 백업 쓰기'
+  ptah -> gemma '가사'
+  ptah -> db '읽고 쓰기'
+  ssd -> itunes '꽂아서 동기화'
+}
+
+views {
+  view index {
+    title '한눈에: 노래raw에서 아이폰까지'
+    include *
+  }
+}
