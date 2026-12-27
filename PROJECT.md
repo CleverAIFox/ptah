@@ -50,7 +50,7 @@ DB는 맥 안의 SQLite 파일 하나다(`~/Library/Application Support/Ptah/pta
 - 화면과 명령줄은 같은 함수를 부른다.
 - 시험은 임시 폴더의 `ptah_test.sqlite3`만 쓴다(`PTAH_DB`). 진짜 DB의 자리를 쓰지 않는다.
 - 서버는 `127.0.0.1`에만 연다. DB는 파일이라 열 포트가 없다.
-- 화면은 보관함이 첫 화면이다(ADR-0008). `cd frontend && pnpm run build`로 만든 뒤 `just ptah serve`로 연다(`http://127.0.0.1:8433`). 개발 중에는 서버를 `PTAH_DEV_ORIGIN=http://localhost:5173`으로 켜고 `pnpm dev`를 쓴다.
+- 화면은 보관함이 첫 화면이다(ADR-0008). 쓰는 사람은 맥 앱 `Ptah.app`으로 연다(ADR-0010). 앱 하나가 창, 서버(127.0.0.1:8433), DB를 다 갖고, 창을 닫으면 다 끝난다. 저장소에서는 `cd frontend && pnpm run build` 뒤 `just ptah app`(창) 또는 `just ptah serve`(브라우저, `http://127.0.0.1:8433`)로 연다. 앱은 `v*` 태그를 올리면 release.yml이 맥 러너에서 만들어 릴리스에 올린다. 개발 중에는 서버를 `PTAH_DEV_ORIGIN=http://localhost:5173`으로 켜고 `pnpm dev`를 쓴다.
 - 과금되는 서비스와 중국 모델을 쓰지 않는다.
 - 규칙이나 지시문을 바꿔 결과가 달라지면 그 파일의 판 번호를 1 올린다. 전체 곡이 다시 처리된다.
 

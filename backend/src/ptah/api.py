@@ -14,6 +14,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, Protocol
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -31,7 +32,10 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("PTAH_PORT", "8433"))
 # 개발 중에만 Vite 서버의 주소를 더한다. 예: http://localhost:5173
 DEV_ORIGINS = [o for o in os.environ.get("PTAH_DEV_ORIGIN", "").split(",") if o]
-SCREEN = Path(__file__).parents[3] / "frontend" / "dist"
+# 만든 화면. 앱은 묶음 안의 화면을 PTAH_SCREEN으로 준다
+SCREEN = Path(
+    os.environ.get("PTAH_SCREEN") or Path(__file__).parents[3] / "frontend" / "dist"
+)
 _SAFE = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -212,12 +216,37 @@ _JOBS: dict[str, tuple[str, ...]] = {
 }
 
 
-def create_app(port: int = PORT) -> FastAPI:
-    """서버를 만든다. 시험은 이것을 바로 부른다."""
+class Window(Protocol):
+    """맥 앱의 창. `ptah serve`로 브라우저에서 열 때는 없다."""
+
+    def quit(self, when: str) -> None:
+        """after: 하던 일이 끝나면 끈다. now: 지금 끈다. cancel: 끄지 않는다."""
+
+    def front(self) -> None:
+        """창을 앞으로 가져온다."""
+
+    def update(self) -> dict[str, object]:
+        """새 판이 있는지. 화면이 켜질 때 한 번 묻는다."""
+        ...
+
+    def install(self) -> dict[str, object]:
+        """새 판으로 바꾼다. 사용자가 눌렀을 때만."""
+        ...
+
+
+class Quit(BaseModel):
+    """창을 닫을 때 고른 것."""
+
+    when: Literal["after", "now", "cancel"]
+
+
+def create_app(port: int = PORT, window: Window | None = None) -> FastAPI:
+    """서버를 만든다. 시험은 이것을 바로 부른다. 앱은 창을 함께 준다."""
     app = FastAPI(title="Ptah", docs_url=None, redoc_url=None, openapi_url=None)
     hosts, origins = _names(port)
     state: dict[str, Job | None] = {"job": None}
     lock = threading.Lock()
+    app.state.job = lambda: state["job"]  # 앱이 창을 닫을 때 하던 일을 본다
 
     @app.middleware("http")
     async def same_machine_only(
@@ -575,8 +604,38 @@ def create_app(port: int = PORT) -> FastAPI:
         job = state["job"]
         return None if job is None else job.view()
 
+    @app.get("/api/app")
+    def in_app() -> dict[str, object]:
+        """앱 창에서 열렸나. 브라우저에서는 닫기 물음과 새 판 알림을 보이지 않는다."""
+        return {"app": window is not None}
+
+    def need_window() -> Window:
+        if window is None:
+            raise HTTPException(404, "앱 창에서만 됩니다")
+        return window
+
+    @app.post("/api/app/quit")
+    def quit_app(body: Quit) -> dict[str, str]:
+        need_window().quit(body.when)
+        return {"when": body.when}
+
+    @app.post("/api/app/front")
+    def to_front() -> dict[str, bool]:
+        need_window().front()
+        return {"ok": True}
+
+    @app.get("/api/app/update")
+    def new_version() -> dict[str, object]:
+        return need_window().update()
+
+    @app.post("/api/app/update")
+    def install_version() -> dict[str, object]:
+        return need_window().install()
+
     if SCREEN.is_dir():
         app.mount("/assets", StaticFiles(directory=SCREEN / "assets"), "assets")
+        if (SCREEN / "brand").is_dir():  # 앱을 만들 때 받아 넣은 로고
+            app.mount("/brand", StaticFiles(directory=SCREEN / "brand"), "brand")
 
         @app.get("/{path:path}")
         def screen(path: str) -> FileResponse:

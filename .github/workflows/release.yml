@@ -1,0 +1,67 @@
+# 릴리스: v로 시작하는 태그를 올리면 맥 러너가 Ptah.app을 만들어 GitHub 릴리스에 올린다(ADR-0010).
+# 공개 저장소의 GitHub 호스트 러너는 맥도 값이 없다. 다른 유료 서비스는 쓰지 않는다.
+# 1.0.0-rc.1처럼 - 가 붙은 태그는 시험판(pre-release)으로 올린다. 앱의 새 판 알림은
+# 정식판 앱에 시험판을 보이지 않는다(update.py).
+# 앱은 지어낸 것만 담는다. build.py가 mp3, DB, 그림 같은 파일이 들어갔는지 목록으로 보고 멈춘다.
+# 올린 zip에는 빌드 증명(artifact attestation)을 붙인다. 앱은 새 판을 바꾸기 전에 이것을 본다.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: write # 릴리스를 만든다
+      id-token: write # 빌드 증명에 서명한다
+      attestations: write
+    steps:
+      - name: 태그 확인
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "태그 모양이 아닙니다: $TAG"; exit 1; }
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: 시험
+        working-directory: backend
+        run: |
+          uv sync --locked
+          uv run pytest
+      - name: 앱 만들기
+        working-directory: backend
+        run: uv run --with pyinstaller==6.22.3 python packaging/build.py --version "$VERSION"
+      - name: 만든 앱이 스스로 도는지
+        working-directory: backend
+        run: .build/dist/Ptah.app/Contents/MacOS/Ptah --check
+      - name: 묶기
+        working-directory: backend
+        run: |
+          ditto -c -k --keepParent .build/dist/Ptah.app "Ptah-$VERSION-mac.zip"
+          unzip -Z1 "Ptah-$VERSION-mac.zip" > files.txt
+          if grep -Eiq '\.(mp3|m4a|sqlite3?|db|dump|jpe?g|jfif|lrc)$|노래\.txt' files.txt; then
+            echo "앱에 들어가면 안 되는 파일이 있습니다"; grep -Ei '\.(mp3|m4a|sqlite3?|db|dump|jpe?g|jfif|lrc)$|노래\.txt' files.txt; exit 1
+          fi
+          echo "파일 $(wc -l < files.txt)개"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: backend/Ptah-${{ env.VERSION }}-mac.zip
+      - name: 릴리스
+        working-directory: backend
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=()
+          [[ "$TAG" == *-* ]] && pre=(--prerelease)
+          gh release create "$TAG" "Ptah-$VERSION-mac.zip" --repo "$GITHUB_REPOSITORY" \
+            --title "Ptah $VERSION" --generate-notes --verify-tag "${pre[@]}"

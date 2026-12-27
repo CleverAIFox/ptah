@@ -2,13 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type Detail, type Job, type Song, type Status } from "./api";
 import { working } from "./lyrics";
 import { AddSong } from "./screens/AddSong";
+import { CloseAsk } from "./screens/CloseAsk";
+import { NewVersion } from "./screens/NewVersion";
 import { Review } from "./screens/Review";
 import { Settings } from "./screens/Settings";
 import { Empty, Library } from "./screens/Songs";
 import { useJob } from "./useJob";
 
-const LOGO =
-	"https://raw.githubusercontent.com/CleverAIFox/aind/v0.9.0/brand/logo/ptah";
+/** 화면을 만들 때 aind의 고정 커밋에서 받아 넣은 로고(brand.ts). 인터넷 없이도 뜬다. */
+const LOGO = "/brand/ptah";
 
 export type Screen =
 	| { name: "library" }
@@ -141,6 +143,7 @@ export function App() {
 					</button>
 				</div>
 			</header>
+			<NewVersion />
 			{error && (
 				<p className="error" role="alert">
 					{error}
@@ -184,6 +187,7 @@ export function App() {
 					{toast}
 				</div>
 			)}
+			<CloseAsk />
 		</div>
 	);
 }

@@ -109,7 +109,19 @@ export const api = {
 		call<{ path: string | null }>("/api/choose-folder", { prompt }),
 	toLabel: () => call<Change[]>("/api/label"),
 	label: (a: Answer) => call<{ total: number }>("/api/label", a),
+	// 맥 앱 창에서만 있는 것. 브라우저에서 열면 app이 거짓이다
+	inApp: () => call<{ app: boolean }>("/api/app"),
+	quit: (when: "after" | "now" | "cancel") =>
+		call<{ when: string }>("/api/app/quit", { when }),
+	newVersion: () => call<NewVersion>("/api/app/update"),
+	install: () => call<Installed>("/api/app/update", {}),
 };
+
+/** 새 판. new가 없으면 지금 것이 가장 새것이거나 인터넷이 없다. */
+export type NewVersion = { now: string; new: string | null; notes?: string };
+
+/** 바꾼 결과. ok가 거짓이면 옛 앱이 그대로다. */
+export type Installed = { ok: boolean; why?: string };
 
 /** 파일을 base64로. */
 export async function base64(blob: Blob): Promise<string> {

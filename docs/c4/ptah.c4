@@ -11,7 +11,7 @@ model {
     description '노래raw를 채우고, 볼 것을 고치고, 이상한 수정을 되돌리고, 골든셋에 답한다'
   }
   ptah = system 'Ptah' {
-    description '등록, 확인, 다듬기, 판정, 편집, 검사, 백업(맥북)'
+    description '맥 앱 하나(창, 127.0.0.1 서버, DB). 등록, 확인, 다듬기, 판정, 편집, 검사, 백업. 창을 닫으면 다 끝난다'
   }
   gemma = system 'Gemma 4 12B(Ollama)' {
     description '가사의 틀린 글자. 쓰는 동안만 켠다'
@@ -25,6 +25,9 @@ model {
   ssd = store '외장 SSD' {
     description '노래raw, 완성된 mp3, DB 백업'
   }
+  github = system 'GitHub 릴리스' {
+    description '깃액션이 맥 러너에서 만든 앱과 빌드 증명'
+  }
   itunes = system 'iTunes' {
     description '윈도우 노트북. 아이폰 동기화만'
   }
@@ -35,6 +38,7 @@ model {
   ptah -> gemma '가사'
   ptah -> judge '고친 말'
   ptah -> db '읽고 쓰기'
+  ptah -> github '새 판 묻기, 누르면 받기'
   ssd -> itunes '꽂아서 동기화'
 }
 
