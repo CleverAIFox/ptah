@@ -15,7 +15,7 @@ up:
 
 # 다른 원본 폴더를 쓸 때는 전체 경로로 적는다. 예: just ptah add /Volumes/.../노래raw
 #
-# Ptah 명령. 예: just ptah run, just ptah add, just ptah add --write, just ptah lyrics, just ptah changes, just ptah keep 웬지
+# Ptah 명령. 예: just ptah run, just ptah add, just ptah add --write, just ptah unverified, just ptah lyrics, just ptah changes, just ptah label, just ptah golden, just ptah keep 웬지
 ptah *args: up
     @just secret run uv run --directory backend ptah "$@"
 
