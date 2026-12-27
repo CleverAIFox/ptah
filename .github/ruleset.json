@@ -28,7 +28,8 @@
         "required_status_checks": [
           { "context": "check" },
           { "context": "pr-title" },
-          { "context": "dependency-review" }
+          { "context": "dependency-review" },
+          { "context": "python" }
         ]
       }
     }
