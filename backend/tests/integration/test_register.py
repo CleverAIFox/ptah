@@ -192,6 +192,46 @@ def test_undone_edit_is_not_applied_again(conn, box, monkeypatch):
     assert conn.execute("SELECT lyrics FROM track").fetchone() == ("오늘은 웬지 좋아",)
 
 
+def test_new_check_applies_blocked_fix_without_the_model(conn, box, monkeypatch):
+    """막는 기준만 바뀌면 전에 낸 고침을 다시 보고, 분명한 것은 판정 없이 쓴다."""
+    from ptah import finish, sound
+
+    known = sound._KNOWN
+    monkeypatch.setattr(sound, "_KNOWN", ())
+    register.save(conn, read_inbox(box(words="그건 다 내 거에요")).songs[0])
+    list(register.polish_all(conn, spelling(("거에요", "거예요")), "m"))
+    assert conn.execute("SELECT applied FROM lyrics_edit").fetchall() == [(False,)]
+    monkeypatch.setattr(sound, "_KNOWN", known)
+    monkeypatch.setattr(register, "CHECK_VERSION", 99)
+    assert register.relayout_all(conn, "m") == 1
+    assert conn.execute("SELECT lyrics FROM track").fetchone() == ("그건 다 내 거예요",)
+    rows = conn.execute("SELECT applied, verdict FROM lyrics_edit").fetchall()
+    assert rows == [(True, "규칙")]
+    assert len(conn.execute(finish._READY).fetchall()) == 1  # 판정 없이 mp3로 간다
+
+
+def test_newly_allowed_fix_waits_for_the_judge(conn, box, monkeypatch):
+    from ptah import finish
+
+    register.save(conn, read_inbox(box(words="오늘은 웬지 좋아")).songs[0])
+    register.keep_word(conn, "웬지")
+    list(register.polish_all(conn, spelling(("웬지", "왠지")), "m"))
+    assert conn.execute("SELECT applied FROM lyrics_edit").fetchall() == [(False,)]
+    conn.execute("DELETE FROM lyrics_keep")
+    monkeypatch.setattr(register, "CHECK_VERSION", 99)
+    assert register.relayout_all(conn, "m") == 1
+    rows = conn.execute("SELECT applied, verdict FROM lyrics_edit").fetchall()
+    assert rows == [(True, None)]
+    assert conn.execute(finish._READY).fetchall() == []  # 판정자가 보기 전에는 멈춘다
+
+
+def test_known_fix_is_not_asked_to_the_judge(conn, box):
+    register.save(conn, read_inbox(box(words="그건 다 내 거에요")).songs[0])
+    list(register.polish_all(conn, spelling(("거에요", "거예요")), "m"))
+    rows = conn.execute("SELECT applied, verdict FROM lyrics_edit").fetchall()
+    assert rows == [(True, "규칙")]
+
+
 def test_lyrics_command_skips_the_model_for_layout_only(conn, box, monkeypatch, pg):
     from ptah import cli
 
@@ -215,3 +255,34 @@ def test_lyrics_command_skips_the_model_for_layout_only(conn, box, monkeypatch, 
     said = []
     assert cli._lyrics(say=said.append) == 0
     assert said[0] == "다시 만든 곡 1 (모델 없이)"
+
+
+def test_lyrics_command_counts_songs_and_verdicts(conn, box, monkeypatch, pg):
+    """다듬기와 판정은 몇 번째인지 보인다(12/98)."""
+    from contextlib import nullcontext
+
+    from ptah import cli
+
+    for name in ("가끔", "나중"):
+        line = f"{name}/Crush//{name} - Single///4:23"
+        register.save(
+            conn,
+            read_inbox(
+                box(
+                    line=line,
+                    mp3_name=f"Crush-{name}",
+                    text=name,
+                    art=f"{name} - Single",
+                    words="오늘은 웬지 좋아",
+                )
+            ).songs[-1],
+        )
+    monkeypatch.setattr(cli, "serving", nullcontext)
+    monkeypatch.setattr(cli, "ask_gemma", lambda: spelling(("웬지", "왠지")))
+    monkeypatch.setattr(cli.db, "connect", lambda dbname="ptah_test": conn)
+    monkeypatch.setattr(cli.db, "backup", lambda home: pg / "b.dump")
+    monkeypatch.setenv("PTAH_HOME", str(pg))
+    said = []
+    assert cli._lyrics(say=said.append) == 0
+    assert [s.split()[:2] for s in said[:2]] == [["✓", "1/2"], ["✓", "2/2"]]
+    assert said[2].startswith("1/2 맞음") and said[3].startswith("2/2 맞음")

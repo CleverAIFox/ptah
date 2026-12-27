@@ -13,7 +13,10 @@ from .layout import lay_out, space
 from .lyrics import normalize
 from .sound import same_sound
 
-POLISH_VERSION = 3  # 지시문이나 아래 기준을 바꾸면 1 올린다
+POLISH_VERSION = 3  # 지시문을 바꾸면 1 올린다. 모델에게 다시 묻는다
+CHECK_VERSION = (
+    1  # 고침을 막는 기준(allowed, sound.py)을 바꾸면 1 올린다. 모델 없이 다시 본다
+)
 
 ATTEMPTS = 3
 
@@ -62,6 +65,15 @@ def _swaps_person(before: str, after: str) -> bool:
     return a != b
 
 
+def allowed(edit: Edit, keep: Collection[str] = ()) -> bool:
+    """코드가 받아들이는 고침인가. 소리가 같고, 사람이 그대로고, 지킬 말이 없다."""
+    return (
+        same_sound(edit.before, edit.after)
+        and not _swaps_person(edit.before, edit.after)
+        and not any(k in edit.before for k in keep)
+    )
+
+
 def _check_line(
     no: int, old: str, new: str, keep: Collection[str], out: Polished
 ) -> str:
@@ -75,11 +87,7 @@ def _check_line(
             words += a[i1:i2]
             continue
         edit = Edit(no, " ".join(a[i1:i2]), " ".join(b[j1:j2]))
-        ok = (
-            same_sound(edit.before, edit.after)
-            and not _swaps_person(edit.before, edit.after)
-            and not any(k in edit.before for k in keep)
-        )
+        ok = allowed(edit, keep)
         (out.edits if ok else out.rejected).append(edit)
         words += b[j1:j2] if ok else a[i1:i2]
     return " ".join(words)
@@ -124,10 +132,11 @@ def _word(before: str) -> re.Pattern[str]:
 
 
 def rebuild(raw: str, edits: Sequence[Edit], keep: Collection[str] = ()) -> Polished:
-    """모델 없이 다시 만든다. 띄어쓰기나 줄 규칙만 바뀌었을 때 쓴다.
+    """모델 없이 다시 만든다. 띄어쓰기, 줄, 막는 기준만 바뀌었을 때 쓴다.
 
-    원본을 지금 규칙으로 늘어놓고, 전에 받아들인 글자 고침을 다시 쓴다.
+    원본을 지금 규칙으로 늘어놓고, 모델이 전에 낸 글자 고침을 지금 기준으로 다시 본다.
     고침은 원래 줄에서 먼저 찾고, 줄이 옮겨졌으면 다른 줄에서 찾는다.
+    받아들이지 않거나 찾지 못한 고침은 rejected에 담는다.
     """
     text = normalize(raw)
     out = Polished("")
@@ -141,7 +150,7 @@ def rebuild(raw: str, edits: Sequence[Edit], keep: Collection[str] = ()) -> Poli
         found = next(
             (i for i in order if 0 <= i < len(lines) and word.search(lines[i])), None
         )
-        if found is None:
+        if found is None or not allowed(e, keep):
             out.rejected.append(e)
             continue
         lines[found] = word.sub(lambda _, a=e.after: a, lines[found], count=1)

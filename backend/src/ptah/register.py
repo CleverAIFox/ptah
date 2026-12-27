@@ -13,7 +13,17 @@ from .inbox import Entry, Problem, Song, check_mp3, key
 from .judge import JUDGE_VERSION
 from .layout import LAYOUT_VERSION
 from .lyrics import RULE_VERSION, normalize
-from .polish import POLISH_VERSION, Ask, Edit, NotPolished, Polished, polish, rebuild
+from .polish import (
+    CHECK_VERSION,
+    POLISH_VERSION,
+    Ask,
+    Edit,
+    NotPolished,
+    Polished,
+    polish,
+    rebuild,
+)
+from .sound import known_fix
 
 _FIND_ALBUM = """
 SELECT album_id FROM album WHERE title = %(title)s AND art_sha256 = sha256(%(art)s)
@@ -65,8 +75,8 @@ ORDER BY track_id
 """
 
 _EDIT = """
-INSERT INTO lyrics_edit (track_id, line_no, before, after, applied)
-VALUES (%s, %s, %s, %s, %s)
+INSERT INTO lyrics_edit (track_id, line_no, before, after, applied, verdict)
+VALUES (%s, %s, %s, %s, %s, %s)
 """
 
 # 이 말이 들어간 곳을 고쳤던 곡을 다시 다듬게 한다
@@ -218,16 +228,25 @@ def verify(conn: psycopg.Connection, track_ids: list[int]) -> list[int]:
 
 def _made(model: str) -> str:
     versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
+    versions += f" 검사{CHECK_VERSION}"
     return f"{versions} 판정{JUDGE_VERSION} {model}"
 
 
-_LAYOUT = re.compile(r" 줄\d+ ")
+# 모델 없이 다시 만들 수 있는 판. 검사 판이 없는 옛 기록도 같게 본다
+_LAYOUT = re.compile(r" (?:줄|검사)\d+(?= )")
+
+
+def _verdict(e: Edit) -> str | None:
+    """분명히 틀린 표기를 고친 것은 판정자에게 묻지 않는다."""
+    return "규칙" if known_fix(e.before, e.after) else None
 
 
 def relayout_all(conn: psycopg.Connection, model: str) -> int:
-    """띄어쓰기와 줄 규칙만 바뀐 곡을 모델 없이 다시 만든다. 다시 만든 곡 수.
+    """띄어쓰기, 줄, 막는 기준만 바뀐 곡을 모델 없이 다시 만든다. 다시 만든 곡 수.
 
-    원본과 전에 받아들인 글자 고침으로 만든다. 판정은 그대로 둔다.
+    원본과 모델이 전에 낸 글자 고침으로 만든다. 판정자가 틀리다고 한 고침은 다시 쓰지
+    않는다. 전에 막혔다가 지금 기준을 통과한 고침은 판정 전까지 mp3로 가지 않는다.
+    분명히 틀린 표기를 고친 것만 판정 없이 간다(`_verdict`).
     """
     made = _made(model)
     rest = _LAYOUT.sub(" ", made)
@@ -244,7 +263,8 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
             continue  # 글자 규칙이나 모델이 바뀌면 polish_all이 처음부터 한다
         edits = conn.execute(
             "SELECT ctid, line_no, before, after FROM lyrics_edit"
-            " WHERE track_id = %s AND applied ORDER BY line_no, ctid",
+            " WHERE track_id = %s AND verdict IS DISTINCT FROM '틀림'"
+            " ORDER BY line_no, ctid",
             (track_id,),
         ).fetchall()
         result = rebuild(raw, [Edit(n, b, a) for _, n, b, a in edits], keep)
@@ -263,10 +283,11 @@ def relayout_all(conn: psycopg.Connection, model: str) -> int:
                 lines = placed.get((before, after))
                 if lines:  # 줄이 옮겨졌으면 줄 번호를 따라 고친다
                     conn.execute(
-                        "UPDATE lyrics_edit SET line_no = %s WHERE ctid = %s",
-                        (lines.pop(0), ctid),
+                        "UPDATE lyrics_edit SET line_no = %s, applied = true,"
+                        " verdict = coalesce(verdict, %s) WHERE ctid = %s",
+                        (lines.pop(0), _verdict(Edit(0, before, after)), ctid),
                     )
-                else:  # 다시 찾지 못한 고침은 적용하지 않은 것으로 둔다
+                else:  # 찾지 못했거나 막힌 고침은 적용하지 않은 것으로 둔다
                     conn.execute(
                         "UPDATE lyrics_edit SET applied = false WHERE ctid = %s",
                         (ctid,),
@@ -309,7 +330,8 @@ def polish_all(conn: psycopg.Connection, ask: Ask, model: str) -> Iterator[Done]
             conn.execute("DELETE FROM lyrics_edit WHERE track_id = %s", (track_id,))
             for edits, applied in ((result.edits, True), (result.rejected, False)):
                 for e in edits:
-                    row = (track_id, e.line_no, e.before, e.after, applied)
+                    verdict = _verdict(e) if applied else None
+                    row = (track_id, e.line_no, e.before, e.after, applied, verdict)
                     conn.execute(_EDIT, row)
         yield Done(name, result, "")
 

@@ -34,7 +34,7 @@ _NASAL = {"ㄱ": "ㅇ", "ㄷ": "ㄴ", "ㅂ": "ㅁ"}
 
 # 소리가 조금 달라져도 틀린 표기임이 분명한 것
 _KNOWN = (("몇일", "며칠"), ("몇 일", "며칠"), ("어떻해", "어떡해"))
-_KNOWN += (("않", "안 "), ("어의없", "어이없"))
+_KNOWN += (("않", "안 "), ("어의없", "어이없"), ("거에요", "거예요"))
 
 
 def _join(now: list[str], nxt: list[str]) -> None:
@@ -109,5 +109,16 @@ def same_sound(before: str, after: str) -> bool:
         wrong in before
         and right in after
         and heard(before.replace(wrong, right)) == heard(after)
+        for wrong, right in _KNOWN
+    )
+
+
+def known_fix(before: str, after: str) -> bool:
+    """틀린 표기임이 분명한 것(`_KNOWN`)만 고쳤나. 판정자에게 묻지 않아도 된다.
+
+    띄어쓰기까지 그대로 맞아야 한다. 않네와 안네처럼 붙여 쓰면 다른 말일 수 있다.
+    """
+    return any(
+        wrong in before and before.replace(wrong, right) == after
         for wrong, right in _KNOWN
     )
