@@ -3,6 +3,7 @@
 import argparse
 import sys
 from collections import Counter
+from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from .inbox import Problem, read_inbox
 from .judge import VERDICTS, judge_all
 from .register import changes, keep_word, polish_all, save, unverified, verify
 
+type Say = Callable[[str], None]  # 명령의 출력. 화면은 진행 기록에 모은다
+
 
 def _home_or_none() -> Path | None:
     try:
@@ -24,29 +27,29 @@ def _home_or_none() -> Path | None:
         return None
 
 
-def _up() -> int:
+def _up(say: Say = print) -> int:
     home = _home_or_none()
-    print(f"✓ DB: {db.prepare(home)}")
+    say(f"✓ DB: {db.prepare(home)}")
     with db.connect() as conn:
         row = conn.execute(
             "SELECT count(*), count(*) FILTER (WHERE verified_at IS NULL),"
             " count(*) FILTER (WHERE lyrics_made IS NULL) FROM track"
         ).fetchone()
     assert row is not None
-    print(f"✓ 곡 {row[0]}, 확인할 곡 {row[1]}, 다듬을 가사 {row[2]}")
+    say(f"✓ 곡 {row[0]}, 확인할 곡 {row[1]}, 다듬을 가사 {row[2]}")
     dumps = db.backups(home) if home else []
-    print(f"✓ 마지막 백업 {dumps[-1].name}" if dumps else "! 백업이 없습니다")
+    say(f"✓ 마지막 백업 {dumps[-1].name}" if dumps else "! 백업이 없습니다")
     return 0
 
 
-def _add(folder: Path | None, write: bool) -> int:
+def _add(folder: Path | None, write: bool, say: Say = print) -> int:
     home = find_home()
     report = read_inbox(folder or folders(home).raw)
     for no, name, why in report.problems:
-        print(f"✕ {no}번째 줄 {name}: {why}")
+        say(f"✕ {no}번째 줄 {name}: {why}")
     if not write:
         ok, bad = len(report.songs), len(report.problems)
-        print(f"넣을 곡 {ok}, 고칠 곡 {bad}. 저장하려면 --write")
+        say(f"넣을 곡 {ok}, 고칠 곡 {bad}. 저장하려면 --write")
         return 0
     done: Counter[str] = Counter()
     with db.connect() as conn:
@@ -57,17 +60,17 @@ def _add(folder: Path | None, write: bool) -> int:
                 done["실패"] += 1
                 why = e.diag.constraint_name or e
                 name = f"{song.entry.artist} - {song.entry.title}"
-                print(f"✕ {name}: DB가 거부했습니다. {why}")
+                say(f"✕ {name}: DB가 거부했습니다. {why}")
     counts = ", ".join(
         f"{k} {done[k]}" for k in ("새로 넣음", "고침", "그대로", "실패")
     )
-    print(f"{counts}, 못 읽음 {len(report.problems)}")
+    say(f"{counts}, 못 읽음 {len(report.problems)}")
     if done["새로 넣음"] or done["고침"]:
-        print(f"✓ 백업 {db.backup(home).name}")
+        say(f"✓ 백업 {db.backup(home).name}")
     return 1 if done["실패"] or report.problems else 0
 
 
-def _lyrics(limit: int | None = None) -> int:
+def _lyrics(limit: int | None = None, say: Say = print) -> int:
     home = find_home()
     changed = failed = judged = 0
     stopped = ""
@@ -79,15 +82,15 @@ def _lyrics(limit: int | None = None) -> int:
                 ):
                     if song.result is None:
                         failed += 1
-                        print(f"✕ {song.name}: {song.why}")
+                        say(f"✕ {song.name}: {song.why}")
                         continue
                     changed += 1
-                    print(f"✓ {song.name}")
+                    say(f"✓ {song.name}")
                 if changed:
                     unload(MODEL)
                 for one in judge_all(conn, ask_judge()):
                     judged += 1
-                    print(f"{one.verdict}  {one.before} → {one.after}  ({one.name})")
+                    say(f"{one.verdict}  {one.before} → {one.after}  ({one.name})")
                 if judged:
                     unload(JUDGE)
         except ModelOff as e:
@@ -95,13 +98,13 @@ def _lyrics(limit: int | None = None) -> int:
         except KeyboardInterrupt:
             stopped = "! 멈췄습니다. 다시 돌리면 이어서 합니다"
     if changed or judged:
-        print(f"✓ 백업 {db.backup(home).name}")
+        say(f"✓ 백업 {db.backup(home).name}")
     if stopped:
-        print(stopped)
+        say(stopped)
     return 1 if failed or stopped else 0
 
 
-def _mp3() -> int:
+def _mp3(say: Say = print) -> int:
     where = folders(find_home())
     did: Counter[str] = Counter()
     with db.connect() as conn:
@@ -109,41 +112,45 @@ def _mp3() -> int:
             for made in finish_all(conn, where):
                 did[made.did] += 1
                 for note in made.notes:
-                    print(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
+                    say(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
         except KeyboardInterrupt:
-            print("! 멈췄습니다. 다시 돌리면 이어서 합니다")
+            say("! 멈췄습니다. 다시 돌리면 이어서 합니다")
             return 1
         for name in strangers(conn, where):
-            print(f"! DB에 없는 파일: {name}")
-    print(", ".join(f"{k} {did[k]}" for k in ("만듦", "고침", "그대로", "실패")))
+            say(f"! DB에 없는 파일: {name}")
+    say(", ".join(f"{k} {did[k]}" for k in ("만듦", "고침", "그대로", "실패")))
     return 1 if did["실패"] else 0
 
 
-def _run() -> int:
+def _run(say: Say = print) -> int:
     """넣고, 확인 도장이 있는 곡만 완성까지 간다."""
-    bad = [step() for step in (lambda: _add(None, True), _lyrics, _mp3)]
+    bad = [
+        _add(None, True, say=say),
+        _lyrics(say=say),
+        _mp3(say=say),
+    ]
     with db.connect() as conn:
         left = len(unverified(conn))
     if left:
-        print(f"! 확인을 기다리는 곡 {left}. just ptah unverified로 봅니다")
+        say(f"! 확인을 기다리는 곡 {left}. just ptah unverified로 봅니다")
     return 1 if any(bad) or left else 0
 
 
-def _folders(paths: list[Path]) -> int:
+def _folders(paths: list[Path], say: Say = print) -> int:
     home = find_home()
     where = set_folders(home, *paths) if paths else folders(home)
-    print(f"가져올 곳 {where.raw}")
-    print(f"완성할 곳 {where.done}")
+    say(f"가져올 곳 {where.raw}")
+    say(f"완성할 곳 {where.done}")
     return 0
 
 
-def _changes() -> int:
+def _changes(say: Say = print) -> int:
     with db.connect() as conn:
         found = changes(conn)
     for c in found:
         mark = "? " if c.unsure else ""
-        print(f"{mark}{c.before} → {c.after}  ({c.songs}곡)  {c.where}")
-    print(f"바뀐 말 {len(found)}가지. 틀린 것은 ptah keep '<쓸 모양>'")
+        say(f"{mark}{c.before} → {c.after}  ({c.songs}곡)  {c.where}")
+    say(f"바뀐 말 {len(found)}가지. 틀린 것은 ptah keep '<쓸 모양>'")
     return 0
 
 
@@ -188,32 +195,32 @@ def _golden() -> int:
     return 1 if misses else 0
 
 
-def _unverified() -> int:
+def _unverified(say: Say = print) -> int:
     with db.connect() as conn:
         left = unverified(conn)
     for track_id, line in left:
-        print(f"{track_id}\t{line}")
+        say(f"{track_id}\t{line}")
     return 0
 
 
-def _verify(track_ids: list[int]) -> int:
+def _verify(track_ids: list[int], say: Say = print) -> int:
     home = find_home()
     with db.connect() as conn:
         if missing := verify(conn, track_ids):
-            print(f"✕ 없는 번호라 아무것도 찍지 않았습니다: {missing}")
+            say(f"✕ 없는 번호라 아무것도 찍지 않았습니다: {missing}")
             return 1
         left = len(unverified(conn))
-    print(f"✓ 확인 {len(set(track_ids))}, 남은 곡 {left}")
-    print(f"✓ 백업 {db.backup(home).name}")
+    say(f"✓ 확인 {len(set(track_ids))}, 남은 곡 {left}")
+    say(f"✓ 백업 {db.backup(home).name}")
     return 0
 
 
-def _keep(word: str) -> int:
+def _keep(word: str, say: Say = print) -> int:
     home = find_home()
     with db.connect() as conn:
         again = keep_word(conn, word)
-    print(f"다시 다듬을 곡 {again}. ptah lyrics를 돌리세요")
-    print(f"✓ 백업 {db.backup(home).name}")
+    say(f"다시 다듬을 곡 {again}. ptah lyrics를 돌리세요")
+    say(f"✓ 백업 {db.backup(home).name}")
     return 0
 
 
@@ -240,10 +247,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("unverified", help="확인 도장이 없는 곡을 보여 준다")
     stamp = sub.add_parser("verify", help="정답과 견준 곡에 확인 도장을 찍는다")
     stamp.add_argument("track_ids", type=int, nargs="+", metavar="번호")
+    sub.add_parser("serve", help="화면을 연다(127.0.0.1에서만)")
     args = ap.parse_args(argv)
     if args.command == "folders" and len(args.paths) not in (0, 2):
         ap.error("가져올 곳과 완성할 곳을 함께 적으세요")
     try:
+        if args.command == "serve":
+            from .api import PORT, serve
+
+            print(f"✓ 화면: http://127.0.0.1:{PORT}")
+            serve()
+            return 0
         if args.command == "up":
             return _up()
         if args.command == "add":
