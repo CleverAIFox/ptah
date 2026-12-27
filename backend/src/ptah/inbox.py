@@ -101,6 +101,44 @@ def _one(paths: list[Path], what: str) -> Path:
     return paths[0]
 
 
+def _check_mp3(e: Entry, mp3s: dict[str, list[Path]]) -> None:
+    """`<아티스트>-<곡명>.mp3`가 하나 있고 길이 차이가 1초 미만인지 본다."""
+    full = key(f"{e.artist}-{e.title}")
+    if full not in mp3s:
+        raise Problem(f"mp3가 없습니다: {e.artist}-{e.title}.mp3")
+    mp3 = _one(mp3s[full], "mp3")
+    try:
+        actual = MP3(mp3).info.length
+    except HeaderNotFoundError:
+        raise Problem("mp3를 읽을 수 없습니다") from None
+    gap = abs(actual - e.duration_ms / 1000)
+    if gap >= LENGTH_LIMIT_SEC:
+        raise Problem(f"적은 길이와 mp3 길이가 {gap:.1f}초 다릅니다")
+
+
+def one_song(root: Path, line: str, lyrics_raw: str, art: bytes) -> Song:
+    """화면에서 넣은 한 곡. `노래.txt`의 한 줄과 같은 규칙으로 읽는다.
+
+    Args:
+        root: 가져올 곳. mp3는 그 안의 `노래` 폴더에서 찾는다.
+        line: `곡명/아티스트//앨범///분:초` 모양의 한 줄.
+        lyrics_raw: 붙여 넣은 가사.
+        art: 앨범아트 그림의 바이트.
+
+    Returns:
+        DB에 넣을 곡.
+
+    Raises:
+        Problem: 이 곡을 넣지 못하는 이유.
+    """
+    mp3s = _index(child(root, "노래"), {".mp3"})
+    e = parse_line(1, line, set(mp3s))
+    _check_mp3(e, mp3s)
+    if not art:
+        raise Problem("앨범아트 파일이 없습니다")
+    return Song(e, lyrics_raw, art)
+
+
 def read_inbox(root: Path) -> Report:
     """폴더를 읽기만 한다. 파일을 옮기거나 지우지 않는다."""
     mp3s = _index(child(root, "노래"), {".mp3"})
@@ -135,18 +173,8 @@ def read_inbox(root: Path) -> Report:
         return sum(f"{key(title)}({a})" not in texts for a in artists)
 
     for e in entries:
-        full = key(f"{e.artist}-{e.title}")
         try:
-            if full not in mp3s:
-                raise Problem(f"mp3가 없습니다: {e.artist}-{e.title}.mp3")
-            mp3 = _one(mp3s[full], "mp3")
-            try:
-                actual = MP3(mp3).info.length
-            except HeaderNotFoundError:
-                raise Problem("mp3를 읽을 수 없습니다") from None
-            gap = abs(actual - e.duration_ms / 1000)
-            if gap >= LENGTH_LIMIT_SEC:
-                raise Problem(f"적은 길이와 mp3 길이가 {gap:.1f}초 다릅니다")
+            _check_mp3(e, mp3s)
 
             own_text = key(f"{e.title}({e.artist})")
             if own_text in texts:
