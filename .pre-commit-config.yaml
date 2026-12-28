@@ -55,7 +55,7 @@ repos:
         types_or: [python, pyi]
         files: ^backend/
   - repo: https://github.com/biomejs/pre-commit
-    rev: v2.6.11
+    rev: v2.6.12
     hooks:
       - id: biome-check
         files: ^frontend/.*\.(jsx?|tsx?|c(js|ts)|m(js|ts)|jsonc?|css)$
