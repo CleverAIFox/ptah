@@ -511,7 +511,7 @@ def compare(folder: Path, state: State, tools: Tools) -> State:
 # ── 7. 삭제
 def _allowed(path: Path) -> bool:
     resolved = path.resolve()
-    if resolved in {p.resolve() for p in _protected() if p.exists()}:
+    if resolved in {p.resolve() for p in _protected()}:  # 없는 폴더도 지킨다
         return False
     return resolved.parent != Path("/Volumes")  # 디스크의 맨 위
 
