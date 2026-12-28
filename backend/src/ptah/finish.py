@@ -1,25 +1,21 @@
-"""DB의 곡을 완성 폴더의 mp3로 만든다. 이미 맞는 파일은 건너뛴다."""
+"""다듬은 곡을 완성된 mp3로 만들어 R2에 둔다. 이미 맞는 곡은 건너뛴다.
 
-import unicodedata
+넣은 mp3(또는 지난 완성본)를 받아 태그만 새로 쓰고, 다시 읽어 D1 값과 견주고,
+소리 지문이 넣은 mp3와 같은지 본 뒤에 올린다. 올린 파일의 sha256은 R2가 확인한다.
+"""
+
+import hashlib
+import json
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import mp3
-from .db import Conn
-from .home import Folders, child
-from .inbox import key
+from .cloud import Store, step
 
-_READY = """
-SELECT t.track_id, t.title, t.artist, a.title, t.lyrics, a.art, a.art_mime,
-       t.raw_key, t.done_name
-FROM track t JOIN album a USING (album_id)
-WHERE t.verified_at IS NOT NULL AND t.lyrics_made IS NOT NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM lyrics_edit e
-    WHERE e.track_id = t.track_id AND e.applied AND e.verdict IS NULL)
-ORDER BY t.track_id
-"""
+# 태그를 쓰는 방법을 바꾸면 1 올린다. 오르면 모든 완성본을 다시 쓴다
+MP3_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -31,85 +27,73 @@ class Made:
     notes: list[str] = field(default_factory=list)
 
 
-def _names(folder: Path) -> dict[str, Path]:
-    if not folder.is_dir():
-        return {}
-    return {
-        key(p.stem): p
-        for p in folder.iterdir()
-        if p.suffix.lower() == ".mp3" and not p.name.startswith(".")
-    }
+def fingerprint(tags: mp3.Tags, art_key: str) -> str:
+    """완성본에 쓸 태그 값의 지문. D1의 mp3_tags와 같으면 다시 쓰지 않는다."""
+    values = [
+        MP3_VERSION,
+        tags.title,
+        tags.artist,
+        tags.album,
+        tags.lyrics,
+        art_key,
+        tags.mime,
+    ]
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
-def finish_all(conn: Conn, where: Folders) -> Iterator[Made]:
-    """다듬은 곡만 만든다. 다시 돌리면 달라진 곡만 다시 쓴다.
+def ready(store: Store) -> list[int]:
+    """완성본을 만들 수 있는 곡.
 
-    raw를 지운 곡은 완성 파일의 소리를 그대로 쓴다.
+    도장이 있고, 가사를 다듬었고, 판정을 기다리는 말이 없다.
     """
-    raws, done = _names(child(where.raw, "노래")), _names(where.done)
-    where.done.mkdir(exist_ok=True)
-    # 앨범아트가 커서 한꺼번에 올리지 않는다. 번호만 먼저 받고 한 곡씩 읽는다
-    ready = [n for (n,) in conn.execute(f"SELECT track_id FROM ({_READY})")]
-    for one in ready:
-        row = conn.execute(f"SELECT * FROM ({_READY}) WHERE track_id = ?", (one,))
-        found = row.fetchone()
-        if found is None:  # 그사이 바뀐 곡
+    return [r["track_id"] for r in store.rows("ready_ids")]
+
+
+def finish_all(store: Store, only: list[int] | None = None) -> Iterator[Made]:
+    """다듬은 곡만 만든다. 다시 돌리면 달라진 곡만 다시 쓴다."""
+    for track_id in only if only is not None else ready(store):
+        row = store.one("ready_one", track_id=track_id)
+        if row is None:  # 그사이 바뀐 곡
             continue
-        (
-            track_id,
-            title,
-            artist,
-            album,
-            lyrics,
-            art,
-            mime,
-            raw_key,
-            done_name,
-        ) = found
-        tags = mp3.Tags(title, artist, album, lyrics, bytes(art), mime)
-        name = mp3.file_name(artist, title)
-        same = key(name.removesuffix(".mp3"))
-        raw = raws.get(raw_key or same)
-        # 화면에서 이름을 고친 곡은 마지막으로 쓴 이름의 파일을 새 이름으로 옮긴다
-        last = key(done_name.removesuffix(".mp3")) if done_name else same
-        old = done.get(last) or done.get(same)
-        target = where.done / name
-        if old and unicodedata.normalize("NFC", old.name) != name:
-            if key(old.stem) != same and target.exists():
-                yield Made(name, "실패", [f"같은 이름의 파일이 이미 있습니다: {name}"])
-                continue
-            old = old.rename(target)
-        source = raw or old
-        if source is None:
-            yield Made(name, "실패", ["mp3가 없습니다"])
-            continue
+        yield finish_one(store, row)
+
+
+def finish_one(store: Store, row: dict[str, object]) -> Made:
+    """한 곡의 완성본을 만든다. 실패해도 지난 완성본은 그대로다."""
+    title, artist = str(row["title"]), str(row["artist"])
+    name = mp3.file_name(artist, title)
+    art_key = str(row["art_key"])
+    art = store.get(art_key)
+    tags = mp3.Tags(
+        title, artist, str(row["album"]), str(row["lyrics"]), art, str(row["art_mime"])
+    )
+    want = fingerprint(tags, art_key)
+    if row["mp3_done"] and row["mp3_tags"] == want:
+        return Made(name, "그대로")
+    with tempfile.TemporaryDirectory(prefix="ptah-") as work:
+        source = Path(work) / "source.mp3"
+        target = Path(work) / "done.mp3"
+        with source.open("wb") as f:
+            store.download(str(row["mp3_key"]), f)
         try:
-            same_sound = old is not None and (
-                raw is None or mp3.sound_size(raw) == mp3.sound_size(old)
-            )
-            if old and same_sound and not mp3.check(old, tags):
-                _remember(conn, track_id, done_name, name)
-                yield Made(name, "그대로")
-                continue
-            target = old or target
-            mp3.make(source, target, tags)
-            _remember(conn, track_id, done_name, name)
-            yield Made(name, "고침" if old else "만듦", mp3.notes(target))
+            mp3.make(
+                source, target, tags
+            )  # 다시 읽어 태그를 견주고, 소리가 같은지 본다
+            if mp3.sound(target) != row["sound_sha256"]:
+                raise mp3.BadMp3("넣은 mp3와 소리 데이터가 달라요")
         except mp3.BadMp3 as e:
-            yield Made(name, "실패", [str(e)])
-
-
-def _remember(conn: Conn, track_id: int, was: str | None, name: str) -> None:
-    if was != name:
-        conn.execute(
-            "UPDATE track SET done_name = ? WHERE track_id = ?", (name, track_id)
+            return Made(name, "실패", [str(e)])
+        notes = mp3.notes(target)
+        stored = store.put(target)
+    done = store.run(
+        step(
+            "finish_mp3",
+            track_id=row["track_id"],
+            mp3_key=stored.key,
+            sound=row["sound_sha256"],
+            tags=want,
         )
-
-
-def strangers(conn: Conn, where: Folders) -> list[str]:
-    """완성 폴더에 있지만 DB에 없는 mp3. 이름을 바꾼 곡의 옛 파일이 여기 나온다."""
-    known = {
-        key(mp3.file_name(artist, title).removesuffix(".mp3"))
-        for artist, title in conn.execute("SELECT artist, title FROM track").fetchall()
-    }
-    return sorted(p.name for k, p in _names(where.done).items() if k not in known)
+    )
+    if not done[0].changes:
+        return Made(name, "실패", ["그사이 곡이 바뀌었어요. 다시 해 주세요"])
+    return Made(name, "고침" if row["mp3_done"] else "만듦", notes)

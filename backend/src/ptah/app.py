@@ -1,8 +1,9 @@
-"""맥 앱. 창, 서버, DB가 한 프로세스에 있다. 창을 닫으면 모두 꺼진다(ADR-0010).
+"""맥 앱. 창과 서버가 한 프로세스에 있다. 창을 닫으면 모두 꺼진다(ADR-0010).
 
 창은 pywebview(WKWebView)로 띄우고, 같은 프로세스 안의 서버(`api.create_app`)를 연다.
 서버는 지금처럼 127.0.0.1에서만 받고 같은 보안 검사를 거친다.
 이미 켜져 있으면 새로 켜지 않고 켜져 있는 창을 앞으로 가져온다.
+원본은 Cloudflare에 있고 이 맥에는 잠금 파일만 둔다(ADR-0011).
 """
 
 import fcntl
@@ -16,26 +17,29 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import cli, db, gemma, update
+from . import cli, cloud, gemma, update
 from .api import HOST, PORT, create_app
-from .home import NoHome, find_home
+from .turn import state
 
 if TYPE_CHECKING:
     import webview
 
+    from .ingest import Basket
+
 TITLE = "Ptah"
-_STAGE = {
-    "add": "노래를 넣고",
-    "keep": "가사를 다시 다듬을 준비를 하고",
+_DOING = {
+    "ingest": "노래를 넣고",
+    "words": "가사를 다시 다듬고",
     "lyrics": "가사를 다듬고",
-    "judge": "고친 말을 판정하고",
-    "mp3": "mp3를 만들고",
+    "finish": "가사를 다듬고 mp3를 만들고",
+    "run": "노래를 넣고 다듬고",
+    "export": "mp3를 내보내고",
 }
 
 
 def _lock() -> int | None:
     """한 번에 앱 하나. 이미 켜져 있으면 None. 프로세스가 죽으면 맥이 잠금을 푼다."""
-    path = db.path().with_name("app.lock")
+    path = state() / "app.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -74,7 +78,7 @@ class Window:
         job = self.job()
         if job is None or job.code is not None:
             return None
-        return _STAGE.get(job.stage, "일을 하")
+        return _DOING.get(job.command, "일을 하")
 
     def quit(self, when: str) -> None:
         """after: 끝나면 끈다. now: 곡 사이에서 바로 멈추고 끈다. cancel: 그대로."""
@@ -144,15 +148,6 @@ def _serve(app: object, port: int) -> object:
     return server
 
 
-def _problem_page(why: str) -> str:
-    return (
-        "<!doctype html><meta charset=utf-8><title>Ptah</title>"
-        "<style>body{font:17px -apple-system,sans-serif;margin:48px;"
-        "color-scheme:light dark}</style>"
-        f"<h1>Ptah를 열지 못했어요</h1><p>{why}</p>"
-    )
-
-
 def _keep_log() -> Path:
     """오류의 원문을 남기는 곳. 화면에는 보내지 않는다. 최근 1MB씩 세 개를 둔다."""
     import logging
@@ -183,16 +178,7 @@ def main(port: int = PORT) -> int:
     if lock is None:
         _ask_front(port)
         return 0
-    try:
-        home: Path | None = find_home()
-    except NoHome:
-        home = None  # SSD가 없어도 보관함, 찾기, 가사, 앨범아트는 보인다
-    try:
-        db.prepare(home)
-    except db.DbProblem as e:
-        webview.create_window(TITLE, html=_problem_page(str(e)), width=640, height=360)
-        webview.start()
-        return 1
+    threading.Thread(target=_cleanup, daemon=True).start()
     window_side = Window()
     app = create_app(port, window_side)
     window_side.job = app.state.job
@@ -210,13 +196,50 @@ def main(port: int = PORT) -> int:
     window_side.view = view
     view.events.closing += window_side.on_closing
     view.events.loaded += lambda: _say_ready(started)
+    view.events.loaded += lambda: _take_drops(view, app.state.basket)
     webview.start(private_mode=False)
     server.should_exit = True  # type: ignore[attr-defined]
     if window_side.busy():
         gemma.stop_now()
     os.close(lock)
-    # 남은 일 실(thread)과 함께 프로세스를 끝낸다. DB는 묶음마다 이미 저장했다
+    # 남은 일 실(thread)과 함께 프로세스를 끝낸다. 곡은 묶음마다 이미 저장했다
     os._exit(0)
+
+
+def _cleanup() -> None:
+    """아무 곡도 가리키지 않은 지 7일이 지난 파일을 지운다.
+
+    인터넷이 없으면 다음에 켤 때 한다.
+    """
+    import logging
+
+    try:
+        gone = cloud.connect().cleanup()
+    except cloud.CloudProblem as e:
+        logging.getLogger("ptah.app").info("파일 정리를 다음에 함: %s", e)
+        return
+    logging.getLogger("ptah.app").info("파일 정리: %s", gone)
+
+
+def _take_drops(view: webview.Window, basket: Basket) -> None:
+    """창에 놓은 파일의 전체 경로를 넣기 바구니에 넣는다. 화면은 계획을 다시 읽는다."""
+    from webview.dom import DOMEventHandler
+
+    def dropped(event: dict[str, object]) -> None:
+        files = event.get("dataTransfer", {})
+        found = files.get("files", []) if isinstance(files, dict) else []
+        paths = [
+            Path(f["pywebviewFullPath"]) for f in found if "pywebviewFullPath" in f
+        ]
+        if paths:
+            basket.add_paths(paths)
+
+    def nothing(_event: dict[str, object]) -> None:
+        return None
+
+    document = view.dom.document
+    document.on("dragover", DOMEventHandler(nothing, prevent_default=True))
+    document.on("drop", DOMEventHandler(dropped, prevent_default=True))
 
 
 def _say_ready(started: float) -> None:

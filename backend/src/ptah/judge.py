@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from .db import Conn
+from .cloud import Store, step
 from .layout import space
 
 JUDGE_VERSION = 1  # 지시문을 바꾸면 1 올린다
@@ -66,22 +66,14 @@ class Judged:
     verdict: str
 
 
-_WAITING = """
-SELECT t.track_id, artist || ' - ' || title, e.line_no, e.before, e.after
-FROM lyrics_edit e JOIN track t USING (track_id)
-WHERE e.applied AND e.verdict IS NULL
-ORDER BY t.track_id, e.line_no, e.before
-"""
-
-
-def judge_all(conn: Conn, judge: Judge) -> Iterator[Judged]:
+def judge_all(store: Store, judge: Judge) -> Iterator[Judged]:
     """아직 판정하지 않은 말을 하나씩 판정한다. 멈추면 남은 것부터 이어 한다."""
-    keep = [w for (w,) in conn.execute("SELECT word FROM lyrics_keep").fetchall()]
-    for track_id, name, no, before, after in conn.execute(_WAITING).fetchall():
-        row = conn.execute(
-            "SELECT lyrics FROM track WHERE track_id = ?", (track_id,)
-        ).fetchone()
-        lines = row[0].split("\n") if row else []
+    keep = [r["word"] for r in store.rows("keep_words")]
+    for w in store.rows("waiting_judge"):
+        track_id, name, no = w["track_id"], w["name"], w["line_no"]
+        before, after = w["before"], w["after"]
+        row = store.one("lyrics_of", track_id=track_id)
+        lines = row["lyrics"].split("\n") if row else []
         if no > len(lines):
             continue
         answer = judge(before, after, lines[no - 1])
@@ -93,15 +85,19 @@ def judge_all(conn: Conn, judge: Judge) -> Iterator[Judged]:
             else:
                 lines[no - 1] = space(old, keep)
                 applied = False
-        with conn.transaction():
-            if not applied:
-                conn.execute(
-                    "UPDATE track SET lyrics = ? WHERE track_id = ?",
-                    ("\n".join(lines), track_id),
-                )
-            conn.execute(
-                "UPDATE lyrics_edit SET verdict = ?, applied = ? WHERE track_id = ?"
-                " AND line_no = ? AND before = ? AND after = ? AND applied",
-                (answer, applied, track_id, no, before, after),
+        steps = []
+        if not applied:
+            steps.append(step("set_lyrics", track_id=track_id, lyrics="\n".join(lines)))
+        steps.append(
+            step(
+                "set_verdict",
+                track_id=track_id,
+                line_no=no,
+                before=before,
+                after=after,
+                verdict=answer,
+                applied=1 if applied else 0,
             )
+        )
+        store.run(*steps)
         yield Judged(name, before, after, answer)
