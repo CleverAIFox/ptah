@@ -229,7 +229,7 @@ def inspect(plan: Plan, tools: Tools) -> None:
     """하나라도 맞지 않으면 아무것도 저장하지 않고 멈춘다."""
     problems: list[str] = []
     if len(plan.songs) > LIMIT:
-        problems.append(f"한 번에 {LIMIT}곡까지 넣어요({len(plan.songs)}곡)")
+        problems.append(f"한 번에 {LIMIT}곡까지 추가해요({len(plan.songs)}곡)")
     names: dict[tuple[str, str], int] = {}
     for song in plan.songs:
         e = song.entry
@@ -596,7 +596,7 @@ def abandon(folder: Path, tools: Tools) -> None:
         shutil.rmtree(folder, ignore_errors=True)
         return
     if state.step >= 4:
-        raise BatchProblem(state.step, "저장한 묶음은 이어 해야 해요")
+        raise BatchProblem(state.step, "저장한 묶음은 계속해야 해요")
     _cancel(state, tools)
     shutil.rmtree(folder, ignore_errors=True)
 

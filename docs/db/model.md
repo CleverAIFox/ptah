@@ -137,6 +137,7 @@ erDiagram
 
 - 마이그레이션은 `db/migrations/NNNN_이름.sql`이다. 적용한 것은 `schema_migration`(번호, 파일 sha256, 적용한 때)에 남긴다. 적용한 파일이 바뀌면 멈춘다.
 - 표 주인 `PTAH_OWNER`만 DDL을 한다. 앱 `PTAH_APP`은 필요한 표의 읽기·쓰기(SELECT, INSERT, UPDATE, DELETE)와 시퀀스 사용만 갖는다. `schema_migration`은 읽기만 한다. ADMIN은 두 계정을 만들 때 처음 한 번만 쓴다.
+- 앱 사용자는 주인 스키마의 크기를 볼 수 없다. 그래서 주인의 권한으로 도는 함수 `ptah_bytes()`(0002)가 주인의 표와 색인 크기를 재고, 앱에는 그 함수의 실행 권한만 준다. 18GB 경고에 쓴다. 이 때문에 주인은 `CREATE PROCEDURE` 권한도 갖는다.
 
 ## 4. 백업의 모양(허깅페이스)
 

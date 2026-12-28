@@ -231,11 +231,12 @@ class Plan:
 
 
 class Basket:
-    """노래 넣기에 모은 것. 화면 서버가 하나를 들고, 명령줄은 한 번 쓰고 버린다."""
+    """노래 추가에 모은 것. 화면 서버가 하나를 들고, 명령줄은 한 번 쓰고 버린다."""
 
     def __init__(self) -> None:
         self.files: list[Picked] = []
         self.refused: list[tuple[str, str]] = []
+        self.hints: dict[str, str] = {}  # 파일 이름 → 떨어진 칸(list, lyrics)
         self.ones: list[tuple[str, Entry]] = []  # 한 곡 넣기로 넣은 것
         self.assigned: dict[str, str] = {}  # 파일 id → 곡 key
         self.fixed: dict[str, Entry] = {}  # 곡 key → 고친 값
@@ -255,8 +256,14 @@ class Basket:
         self.__init__()  # noqa: PLC2801 - 처음 상태로 되돌린다
         self.version = version + 1  # 화면이 바뀐 것을 알아보게 판은 계속 는다
 
-    def add_paths(self, paths: list[Path]) -> None:
-        """고르거나 놓은 파일을 받는다. 같은 파일을 두 번 받으면 한 번만 둔다."""
+    def add_paths(self, paths: list[Path], text_as: str | None = None) -> None:
+        """고르거나 놓은 파일을 받는다. 같은 파일을 두 번 받으면 한 번만 둔다.
+
+        Args:
+            paths: 파일들.
+            text_as: 곡 정보 칸이면 "list", 가사 칸이면 "lyrics".
+                주면 txt를 내용으로 가르지 않는다.
+        """
         have = {p.path for p in self.files if p.path}
         for path in paths:
             name = unicodedata.normalize("NFC", path.name)
@@ -285,7 +292,8 @@ class Basket:
                         continue
                     self.files.append(Picked(self._new_id(), name, "art", path))
                 elif suffix == ".txt":
-                    self._add_text(name, decode(path.read_bytes()), path)
+                    kind = text_as or self.hints.pop(name, None)
+                    self._add_text(name, decode(path.read_bytes()), path, kind)
                 else:
                     self.refused.append((name, KINDS))
             except PermissionError:
@@ -294,8 +302,26 @@ class Basket:
                 self.refused.append((name, MISSING))
         self._changed()
 
-    def _add_text(self, name: str, text: str, path: Path | None) -> None:
-        if is_list(text):
+    def hint(self, kind: str, names: list[str]) -> None:
+        """창에 놓은 txt가 어느 칸에 떨어졌는지. 파일이 먼저 왔으면 다시 가른다."""
+        names = [unicodedata.normalize("NFC", n) for n in names]
+        for name in names:
+            found = [p for p in self.files if p.path and p.path.name == name]
+            if not found:
+                self.hints[name] = kind  # 파일은 곧 온다(app.py의 놓기)
+                continue
+            if all(p.kind == kind or p.kind not in ("list", "lyrics") for p in found):
+                continue
+            path = found[0].path
+            assert path is not None
+            self.files = [p for p in self.files if p.path != path]
+            self._add_text(name, decode(path.read_bytes()), path, kind)
+        self._changed()
+
+    def _add_text(
+        self, name: str, text: str, path: Path | None, kind: str | None = None
+    ) -> None:
+        if kind == "list" or (kind is None and is_list(text)):
             self.files.append(Picked(self._new_id(), name, "list", path, text))
             return
         parts = split_lyrics(text)
@@ -311,11 +337,11 @@ class Basket:
         n = sum(1 for p in self.files if p.path is None) + 1
         if kind == "list":
             self.files.append(
-                Picked(self._new_id(), f"붙여 넣은 목록 {n}", "list", None, text)
+                Picked(self._new_id(), f"붙여넣은 목록 {n}", "list", None, text)
             )
         else:
             for head, body in split_lyrics(text):
-                label = f"붙여 넣은 가사 {n}" + (
+                label = f"붙여넣은 가사 {n}" + (
                     f" [{head[0]}/{head[1]}]" if head else ""
                 )
                 self.files.append(

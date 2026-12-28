@@ -373,7 +373,7 @@ class Library:
                 ids.append(track_id)
             return ids
 
-    # ── 고치기, 지우기, 되돌리기
+    # ── 수정, 삭제, 되돌리기
     def edit(
         self,
         track_ids: Sequence[int],
@@ -626,6 +626,22 @@ class Library:
             ORDER BY e.track_id, e.line_no"""
         )
 
+    def set_verdict(
+        self, track_id: int, line_no: int, before: str, after: str, verdict: str
+    ) -> int:
+        """사람이 답한 판정을 적는다. 바꾼 줄 수."""
+        with self._tx() as cur:
+            cur.execute(
+                """UPDATE lyrics_edit SET verdict = :v WHERE track_id = :t
+                AND line_no = :n AND before = :b AND after = :a AND applied = 1""",
+                v=verdict,
+                t=track_id,
+                n=line_no,
+                b=before,
+                a=after,
+            )
+            return cur.rowcount
+
     def keep_words(self) -> list[str]:
         """늘 이 모양 그대로 둘 말."""
         return [
@@ -762,7 +778,7 @@ class Library:
 
     def db_bytes(self) -> int:
         """이 스키마의 표와 색인이 쓰는 양."""
-        row = self._rows("SELECT NVL(SUM(bytes), 0) AS b FROM user_segments")
+        row = self._rows("SELECT ptah_bytes() AS b FROM dual")
         return int(row[0]["b"])
 
 

@@ -619,3 +619,24 @@ def test_notepad_lyrics_file_is_read(tmp_path, enc):
     (tmp_path / "말랑바위.txt").write_bytes("지어낸 가사\n둘째 줄".encode(enc))
     p = plan(tmp_path)
     assert p.ready and it(p.songs[0].lyrics).text == "지어낸 가사\n둘째 줄"
+
+
+def test_slot_decides_what_a_text_is(tmp_path):
+    """곡 정보 칸에 놓은 txt는 목록, 가사 칸에 놓은 txt는 가사다.
+
+    놓기와 알림의 차례는 아무래도 된다.
+    """
+    from ptah.ingest import Basket
+
+    words = tmp_path / "말랑.txt"
+    words.write_text("말랑/Tokki//말랑 - Single///4:23", encoding="utf-8")
+    b = Basket()
+    b.add_paths([words], "lyrics")  # 목록처럼 보여도 가사 칸에서 골랐다
+    assert [p.kind for p in b.files] == ["lyrics"]
+    b.hint("list", ["말랑.txt"])  # 이미 온 파일을 다시 가른다
+    assert [p.kind for p in b.files] == ["list"]
+    other = tmp_path / "가사.txt"
+    other.write_text("첫 줄/둘째 줄//셋째///1:00", encoding="utf-8")
+    b.hint("lyrics", ["가사.txt"])  # 알림이 먼저 오고
+    b.add_paths([other])  # 파일이 뒤에 온다
+    assert sorted(p.kind for p in b.files) == ["list", "lyrics"]

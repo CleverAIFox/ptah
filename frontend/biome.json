@@ -4,7 +4,7 @@
 	"extends": "//",
 	"overrides": [
 		{
-			"includes": ["src/components/ui/**"],
+			"includes": ["src/ui/**"],
 			"linter": {
 				"rules": {
 					"a11y": {
