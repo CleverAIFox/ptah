@@ -17,6 +17,7 @@ DB는 앱 밖(Application Support)에 있어 앱을 바꿔도 남는다.
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from pathlib import Path
 REPO = "CleverAIFox/ptah"
 API = f"https://api.github.com/repos/{REPO}"
 WORKFLOW = ".github/workflows/release.yml"
+log = logging.getLogger("ptah.update")
 BOT = "github-actions[bot]"
 TIMEOUT = 8
 
@@ -116,6 +118,16 @@ def check() -> dict[str, object]:
     if found is None or _asset(found) is None:
         return {"now": now, "new": None}
     return {"now": now, "new": found["tag_name"].removeprefix("v")}
+
+
+# 화면에 보이는 말. 무엇이 안 됐고 무엇을 하면 되는지만 적는다. 원문은 기록에만 남긴다
+TRUST_FAILED = (
+    "깃액션이 만든 판인지 확인하지 못해 바꾸지 않았어요. 지금 앱은 그대로예요"
+)
+SWAP_FAILED = (
+    "새 판을 받거나 바꾸지 못했어요. 지금 앱은 그대로예요. "
+    "인터넷을 확인하고 다시 눌러 주세요"
+)
 
 
 class NotTrusted(Exception):
@@ -222,12 +234,14 @@ def install() -> dict[str, object]:
             )
             swap(current, new, keep)
     except NotTrusted as e:
-        return {"ok": False, "why": str(e)}
+        log.warning("새 판을 믿지 못함: %s", e)
+        return {"ok": False, "why": TRUST_FAILED}
     except (
         urllib.error.URLError,
         TimeoutError,
         OSError,
         subprocess.SubprocessError,
-    ) as e:
-        return {"ok": False, "why": f"받거나 바꾸지 못했습니다: {e}"}
+    ):
+        log.exception("새 판으로 바꾸지 못함")
+        return {"ok": False, "why": SWAP_FAILED}
     return {"ok": True, "new": found["tag_name"].removeprefix("v")}  # type: ignore[index]

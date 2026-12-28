@@ -291,3 +291,40 @@ def test_terminal_and_screen_never_run_together(ssd, client, monkeypatch):
     wait(client)
     with db.one_at_a_time("명령줄의 lyrics"):  # 끝나면 다시 쓸 수 있다
         pass
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError("/Users/someone/secret: boom"), api.UNEXPECTED),
+        (
+            FileNotFoundError(2, "No such file", "/Users/someone/secret.mp3"),
+            api.FILE_MISSING,
+        ),
+    ],
+)
+def test_job_error_shows_no_raw_text(ssd, client, monkeypatch, caplog, error, shown):
+    def broken(job):
+        raise error
+
+    monkeypatch.setitem(api._STEPS, "mp3", broken)
+    client.post("/api/jobs/mp3", json={})
+    job = wait(client)
+    text = str(job)
+    assert shown in text and "secret" not in text
+    assert "secret" in caplog.text  # 원문은 기록에만 남는다
+
+
+def test_refused_song_shows_no_raw_text(ssd, box, client, monkeypatch, caplog):
+    import sqlite3
+
+    shutil.copytree(box(), ssd / "노래raw", ignore=lambda *_: ["SSD"])
+
+    def refuse(conn, song):
+        raise sqlite3.IntegrityError("CHECK constraint failed: track_secret_rule")
+
+    monkeypatch.setattr(api, "save", refuse)
+    got = client.post("/api/songs", json=new_song())
+    assert got.status_code == 400
+    assert got.json()["detail"] == api.DB_REFUSED
+    assert "track_secret_rule" in caplog.text

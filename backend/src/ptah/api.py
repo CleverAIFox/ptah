@@ -6,6 +6,7 @@
 
 import base64
 import binascii
+import logging
 import os
 import re
 import sqlite3
@@ -33,6 +34,16 @@ PORT = int(os.environ.get("PTAH_PORT", "8433"))
 # 개발 중에만 Vite 서버의 주소를 더한다. 예: http://localhost:5173
 DEV_ORIGINS = [o for o in os.environ.get("PTAH_DEV_ORIGIN", "").split(",") if o]
 # 만든 화면. 앱은 묶음 안의 화면을 PTAH_SCREEN으로 준다
+log = logging.getLogger("ptah.api")
+# 화면에 보이는 말. 예외의 원문은 보내지 않고 기록(~/Library/Logs/Ptah)에만 남긴다
+FILE_MISSING = (
+    "고른 파일을 찾지 못했어요. 파일이 그 자리에 있는지 보고 다시 골라 주세요"
+)
+DB_REFUSED = "같은 곡이 이미 있거나 적은 값이 규칙에 맞지 않아 넣지 않았어요"
+UNEXPECTED = (
+    "예상하지 못한 문제로 멈췄어요. 기록을 남겼어요. "
+    "다시 해 보고, 또 그러면 알려 주세요"
+)
 SCREEN = Path(
     os.environ.get("PTAH_SCREEN") or Path(__file__).parents[3] / "frontend" / "dist"
 )
@@ -271,8 +282,11 @@ def create_app(port: int = PORT, window: Window | None = None) -> FastAPI:
     def guard[T](work: Callable[[], T]) -> T:
         try:
             return work()
-        except (NoHome, Problem, FileNotFoundError, db.DbProblem) as e:
+        except (NoHome, Problem, db.DbProblem) as e:  # 우리가 쓴 말
             raise HTTPException(400, str(e)) from e
+        except FileNotFoundError as e:
+            log.warning("파일 없음: %s", e)
+            raise HTTPException(400, FILE_MISSING) from e
 
     def run_quick(command: Callable[[cli.Say], int]) -> dict[str, object]:
         job = Job("")
@@ -482,7 +496,8 @@ def create_app(port: int = PORT, window: Window | None = None) -> FastAPI:
                 try:
                     did = save(conn, song)
                 except sqlite3.IntegrityError as e:
-                    raise Problem(f"DB가 거부했습니다. {e}") from e
+                    log.warning("DB가 거부함: %s", e)
+                    raise Problem(DB_REFUSED) from e
             backup = db.backup(home).name if did != "그대로" else None
             return {"did": did, "backup": backup}
 
@@ -575,13 +590,17 @@ def create_app(port: int = PORT, window: Window | None = None) -> FastAPI:
         def work() -> None:
             try:
                 job.code = command(job)
-            except (NoHome, Problem, FileNotFoundError, db.DbProblem) as e:
+            except (NoHome, Problem, db.DbProblem) as e:  # 우리가 쓴 말
                 job.say(f"✕ {e}")
                 job.code = 1
-            except Exception as e:  # 화면이 끝을 알 수 있게 남긴다
-                job.say(f"✕ 예상하지 못한 오류: {e!r}")
+            except FileNotFoundError:
+                log.exception("파일 없음")
+                job.say(f"✕ {FILE_MISSING}")
                 job.code = 1
-                raise
+            except Exception:  # 화면이 끝을 알 수 있게 남긴다. 원문은 기록에만
+                log.exception("%s 중 예상하지 못한 오류", name)
+                job.say(f"✕ {UNEXPECTED}")
+                job.code = 1
             finally:
                 turn.close()
 

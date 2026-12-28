@@ -200,10 +200,40 @@ def test_install_refuses_untrusted_and_keeps_app(tmp_path, monkeypatch):
 
     monkeypatch.setattr(update, "_get", get)
     got = update.install()
-    assert got["ok"] is False and "release.yml" in str(got["why"])
+    assert got == {"ok": False, "why": update.TRUST_FAILED}
     assert (current / "Contents" / "mark").read_text() == "old"
 
 
 def test_install_from_repo_is_refused(monkeypatch):
     monkeypatch.setattr(update, "version", lambda: None)
     assert update.install()["ok"] is False
+
+
+def test_failed_swap_shows_no_error_text(tmp_path, monkeypatch, caplog):
+    current = make_app(tmp_path / "Ptah.app", "old")
+    monkeypatch.setattr(update, "version", lambda: "1.0.0")
+    monkeypatch.setattr(update, "app_path", lambda: current)
+
+    def broken(url):
+        raise OSError("/secret/path: Permission denied")
+
+    monkeypatch.setattr(update, "_download", broken)
+    monkeypatch.setattr(update, "_get", lambda url: [release("v1.0.1")])
+    got = update.install()
+    assert got == {"ok": False, "why": update.SWAP_FAILED}
+    assert "secret" in caplog.text  # 원문은 기록에만 남는다
+
+
+def test_untrusted_shows_no_error_text(tmp_path, monkeypatch):
+    current = make_app(tmp_path / "Ptah.app", "old")
+    monkeypatch.setattr(update, "version", lambda: "1.0.0")
+    monkeypatch.setattr(update, "app_path", lambda: current)
+    monkeypatch.setattr(update, "_download", lambda url: DATA)
+
+    def get(url):
+        if "attestations" in url:
+            return {"attestations": []}
+        return [release("v1.0.1")]
+
+    monkeypatch.setattr(update, "_get", get)
+    assert update.install() == {"ok": False, "why": update.TRUST_FAILED}
