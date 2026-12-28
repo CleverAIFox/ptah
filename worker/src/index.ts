@@ -10,6 +10,7 @@
 
 import { prepare, Refused, type Step } from "./check";
 import { BLOCK_BYTES, cleanup, sniff, WARN_BYTES } from "./files";
+import { reason } from "./reason";
 
 const MAX_STEPS = 200;
 
@@ -83,10 +84,7 @@ async function runSql(request: Request, env: Env): Promise<Response> {
 			})),
 		});
 	} catch (e) {
-		return json(
-			{ error: "db", detail: e instanceof Error ? e.message : String(e) },
-			409,
-		);
+		return json({ error: "db", detail: reason(e) }, 409);
 	}
 }
 
@@ -131,8 +129,13 @@ async function putFile(
 		});
 		created = put !== null;
 	} catch (e) {
+		// 지문이 다른 내용이거나 R2 오류다. 원문은 기록에만 남긴다
+		console.error("R2가 거부함:", e instanceof Error ? e.message : String(e));
 		return json(
-			{ error: "broken", detail: e instanceof Error ? e.message : String(e) },
+			{
+				error: "broken",
+				detail: "R2가 받지 않았습니다(지문이 다르거나 R2 오류)",
+			},
 			400,
 		);
 	}

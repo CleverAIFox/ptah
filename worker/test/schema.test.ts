@@ -8,6 +8,7 @@
 
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { REASONS } from "../src/reason";
 import { addSong, JPEG, MP3, PNG, put, song, sql } from "./help";
 
 const NFD = (s: string) => s.normalize("NFD");
@@ -524,5 +525,31 @@ describe("10. 고치기는 한 문장", () => {
 			params: { ...s, track_id: 1 },
 		});
 		expect(r.body.results[0].changes).toBe(0);
+	});
+});
+
+describe("9. D1이 막은 까닭은 정해 둔 이름으로만 돌려준다", () => {
+	it("오류 원문 대신 종류와 이름만", async () => {
+		const r = await addSong({ title: "둘", source: "멜론" });
+		expect(r.status).toBe(409);
+		expect(r.body.detail).toBe("CHECK: track_source");
+	});
+	it("유일 색인", async () => {
+		await addSong({ artist: "Tokki", title: "말랑" });
+		const r = await addSong({
+			artist: "tokki",
+			title: "말랑",
+			album: "다른 앨범",
+		});
+		expect(r.body.detail).toBe("UNIQUE");
+	});
+	it("표에 있는 이름은 모두 목록에 있다", () => {
+		const text = env.TEST_MIGRATIONS.flatMap((m) => m.queries).join("\n");
+		const names = [
+			...text.matchAll(/CONSTRAINT ([a-z_0-9]+)/g),
+			...text.matchAll(/RAISE\(ABORT, '([a-z_]+):/g),
+		].map((m) => m[1]);
+		expect(names.length).toBeGreaterThan(20);
+		for (const name of names) expect(REASONS).toContain(name);
 	});
 });
