@@ -1,5 +1,14 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api } from "@/api";
+import {
+	AlertDialog,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogHeader,
+	AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 
 declare global {
 	interface Window {
@@ -21,7 +30,6 @@ export function CloseAsk() {
 			window.ptahAskClose = undefined;
 		};
 	}, []);
-	if (doing === null) return null;
 	const pick = async (when: "after" | "now" | "cancel") => {
 		try {
 			await api.quit(when);
@@ -37,45 +45,40 @@ export function CloseAsk() {
 		}
 	};
 	return (
-		<div className="scrim">
-			<div
-				className="card ask"
-				role="alertdialog"
-				aria-modal="true"
-				aria-labelledby="ask-title"
-			>
-				<h2 id="ask-title">{doing} 있어요. 끝나면 끌까요?</h2>
+		<AlertDialog
+			open={doing !== null}
+			// 고른 뒤에 닫으면 창만 닫는다. 고르기 전에 닫으면 취소다
+			onOpenChange={(open) => {
+				if (open) return;
+				if (chosen) setDoing(null);
+				else pick("cancel");
+			}}
+		>
+			<AlertDialogContent>
+				<AlertDialogHeader>
+					<AlertDialogTitle>{doing} 있어요. 끝나면 끌까요?</AlertDialogTitle>
+					<AlertDialogDescription role={chosen ? "status" : undefined}>
+						{chosen || "지금 멈춰도 끝난 곡은 남고, 다음에 켜면 이어서 해요."}
+					</AlertDialogDescription>
+				</AlertDialogHeader>
 				{chosen ? (
-					<p role="status">{chosen}</p>
+					<AlertDialogFooter>
+						<Button variant="outline" onClick={() => setDoing(null)}>
+							닫기
+						</Button>
+					</AlertDialogFooter>
 				) : (
-					<>
-						<p>지금 멈춰도 끝난 곡은 남고, 다음에 켜면 이어서 해요.</p>
-						<div className="ask-actions">
-							<button
-								type="button"
-								className="button primary"
-								onClick={() => pick("after")}
-							>
-								끝나면 끄기
-							</button>
-							<button
-								type="button"
-								className="button"
-								onClick={() => pick("now")}
-							>
-								지금 멈추기
-							</button>
-							<button
-								type="button"
-								className="button"
-								onClick={() => pick("cancel")}
-							>
-								취소
-							</button>
-						</div>
-					</>
+					<AlertDialogFooter>
+						<Button variant="ghost" onClick={() => pick("cancel")}>
+							취소
+						</Button>
+						<Button variant="outline" onClick={() => pick("now")}>
+							지금 멈추기
+						</Button>
+						<Button onClick={() => pick("after")}>끝나면 끄기</Button>
+					</AlertDialogFooter>
 				)}
-			</div>
-		</div>
+			</AlertDialogContent>
+		</AlertDialog>
 	);
 }

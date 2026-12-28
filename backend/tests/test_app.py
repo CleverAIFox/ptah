@@ -10,8 +10,8 @@ from ptah import api, app, cli, gemma
 
 
 class FakeJob:
-    def __init__(self, stage="lyrics", code=None):
-        self.stage, self.code = stage, code
+    def __init__(self, command="lyrics", code=None):
+        self.command, self.code = command, code
 
 
 class FakeView:
@@ -46,6 +46,21 @@ def test_busy_window_asks_first(side):
             break
         time.sleep(0.01)
     assert "가사를 다듬고" in side.view.scripts[0]
+
+
+@pytest.mark.parametrize(
+    ("command", "said"),
+    [
+        ("ingest", "노래를 넣고"),
+        ("words", "가사를 다시 다듬고"),
+        ("finish", "mp3를 만들고"),
+        ("run", "노래를 넣고 다듬고"),
+        ("export", "mp3를 내보내고"),
+    ],
+)
+def test_every_job_has_words_for_the_close_question(side, command, said):
+    side.job = lambda: FakeJob(command)
+    assert said in (side.busy() or "")
 
 
 def test_finished_job_does_not_ask(side):
@@ -175,3 +190,68 @@ def test_app_doors_keep_the_same_guard():
     )
     assert (other.status_code, form.status_code) == (403, 415)
     assert w.calls == []
+
+
+# ── 켜질 때 정리, 창에 놓은 파일
+
+
+def test_cleanup_on_start_waits_when_offline(caplog):
+    """인터넷이 없으면 정리를 다음에 한다. 앱은 그대로 켜진다."""
+    import logging
+
+    caplog.set_level(logging.INFO, "ptah")
+    app._cleanup()  # 시험의 PTAH_URL은 아무도 듣지 않는 자리다
+    assert "다음에 함" in caplog.text
+
+
+class FakeDocument:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+
+def test_dropped_files_go_into_the_basket(tmp_path):
+    from types import SimpleNamespace
+
+    from fakes import mp3
+
+    from ptah.ingest import Basket
+
+    (tmp_path / "토끼구름-말랑바위.mp3").write_bytes(mp3(31))
+    document = FakeDocument()
+    view = SimpleNamespace(dom=SimpleNamespace(document=document))
+    basket = Basket()
+    app._take_drops(view, basket)  # pyright: ignore[reportArgumentType]
+    assert document.handlers["dragover"].prevent_default
+    drop = document.handlers["drop"]
+    assert drop.prevent_default
+    version = basket.version
+    drop.callback({"dataTransfer": {"files": [{"name": "이름만"}]}})
+    assert basket.files == []  # 전체 경로가 없는 것은 넣지 않는다
+    path = str(tmp_path / "토끼구름-말랑바위.mp3")
+    drop.callback({"dataTransfer": {"files": [{"pywebviewFullPath": path}]}})
+    assert [(p.name, p.kind) for p in basket.files] == [
+        ("토끼구름-말랑바위.mp3", "mp3")
+    ]
+    assert basket.version > version
+
+
+def test_built_screen_is_served_once(tmp_path, monkeypatch):
+    """만든 화면(index.html, assets, brand, fonts)을 같은 서버가 준다.
+
+    모르는 주소도 화면이다.
+    """
+    for folder in ("assets", "brand", "fonts"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "a.txt").write_text(folder, encoding="utf-8")
+    (tmp_path / "index.html").write_text("<!doctype html>화면", encoding="utf-8")
+    monkeypatch.setattr(api, "SCREEN", tmp_path)
+    made = api.create_app(8433)
+    client = TestClient(made, base_url=BASE)
+    for folder in ("assets", "brand", "fonts"):
+        assert client.get(f"/{folder}/a.txt").text == folder
+    assert "화면" in client.get("/review").text
+    mounts = [getattr(r, "path", "") for r in made.routes]
+    assert mounts.count("/assets") == 1 and mounts.count("/{path:path}") == 1

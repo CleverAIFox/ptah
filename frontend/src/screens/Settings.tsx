@@ -1,93 +1,86 @@
+import { ArrowRightIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { api, type Change, type Folders } from "../api";
+import { api, type Change } from "@/api";
+import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/kbd";
+import { Bar, useFail } from "@/parts";
+import { useNewVersion } from "./NewVersion";
 
-/** 설정: 폴더 두 개와, 더 모으고 싶을 때 고친 말에 답하기. */
+/** 설정: 버전과, 더 모으고 싶을 때 고친 말에 답하기. */
 export function Settings() {
-	const [where, setWhere] = useState<Folders | null>(null);
-	const [error, setError] = useState("");
-	useEffect(() => {
-		api.folders().then(setWhere, (e: Error) => setError(e.message));
-	}, []);
-
-	const choose = async (which: keyof Folders) => {
-		if (!where) return;
-		const prompt =
-			which === "raw"
-				? "새 노래를 가져올 폴더를 고르세요"
-				: "완성된 노래를 둘 폴더를 고르세요";
-		try {
-			const { path } = await api.chooseFolder(prompt);
-			if (path) setWhere(await api.setFolders({ ...where, [which]: path }));
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
-		}
-	};
-
 	return (
-		<main className="settings">
-			<h1>설정</h1>
-			{error && (
-				<p className="error" role="alert">
-					{error}
-				</p>
-			)}
-			<section className="card setting">
-				<h2>폴더</h2>
-				{where && (
-					<>
-						<Place
-							label="가져올 곳"
-							hint="새 노래, 가사, 앨범아트가 있는 폴더"
-							path={where.raw}
-							onPick={() => choose("raw")}
-						/>
-						<Place
-							label="완성할 곳"
-							hint="다 된 mp3를 두는 폴더. iTunes가 읽어요"
-							path={where.done}
-							onPick={() => choose("done")}
-						/>
-					</>
-				)}
-			</section>
-			<Teach />
-		</main>
+		<>
+			<Bar title="설정" />
+			<div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6">
+				<div className="mx-auto flex max-w-2xl flex-col gap-4 pt-2">
+					<Version />
+					<Teach />
+				</div>
+			</div>
+		</>
 	);
 }
 
-function Place({
-	label,
-	hint,
-	path,
-	onPick,
+function Card({
+	title,
+	children,
 }: {
-	label: string;
-	hint: string;
-	path: string;
-	onPick: () => void;
+	title: string;
+	children: React.ReactNode;
 }) {
 	return (
-		<div className="place">
-			<div>
-				<p className="strong">{label}</p>
-				<p className="muted">{hint}</p>
-				<code>{path}</code>
-			</div>
-			<button type="button" className="button secondary" onClick={onPick}>
-				바꾸기
-			</button>
-		</div>
+		<section className="flex flex-col gap-3 rounded-2xl bg-card p-5 ring-1 ring-border">
+			<h2 className="text-base font-semibold">{title}</h2>
+			{children}
+		</section>
+	);
+}
+
+/** 지금 버전과 새 버전. 맥 앱 창에서만 안다. */
+function Version() {
+	const { found, inApp, said, busy, install } = useNewVersion();
+	return (
+		<Card title="버전">
+			{inApp === false ? (
+				<p className="text-muted-foreground">
+					버전은 맥 앱 창에서 열었을 때만 알 수 있어요.
+				</p>
+			) : found ? (
+				<div className="flex flex-wrap items-center gap-3">
+					<p className="flex-1">
+						지금 버전 <strong className="tabular-nums">{found.now}</strong>
+						{found.new
+							? ` · 새 버전 ${found.new}이 있어요`
+							: " · 가장 새 버전이에요"}
+					</p>
+					{found.new && !said && (
+						<Button size="sm" disabled={busy} onClick={install}>
+							{busy ? "바꾸는 중" : "바꾸기"}
+						</Button>
+					)}
+					{said && (
+						<p role="status" className="w-full text-muted-foreground">
+							{said}
+						</p>
+					)}
+				</div>
+			) : (
+				<p className="text-muted-foreground">
+					새 버전을 알아보지 못했어요. 인터넷에 연결되면 다시 알아봐요.
+				</p>
+			)}
+		</Card>
 	);
 }
 
 /** 고친 말에 하나씩 답해 다듬기를 잴 답을 모은다(`ptah label`과 같다). 가사는 바꾸지 않는다. */
 function Teach() {
+	const fail = useFail();
 	const [todo, setTodo] = useState<Change[] | null>(null);
 	const [count, setCount] = useState(0);
-	const [error, setError] = useState("");
 	useEffect(() => {
-		api.toLabel().then(setTodo, (e: Error) => setError(e.message));
-	}, []);
+		api.toLabel().then(setTodo, fail);
+	}, [fail]);
 	const now = todo?.[0];
 	const answer = useCallback(
 		async (right: boolean | null) => {
@@ -99,10 +92,10 @@ function Teach() {
 				}
 				setTodo((t) => t?.slice(1) ?? null);
 			} catch (e) {
-				setError(e instanceof Error ? e.message : String(e));
+				fail(e);
 			}
 		},
-		[now],
+		[now, fail],
 	);
 	useEffect(() => {
 		const key = (e: KeyboardEvent) => {
@@ -120,57 +113,50 @@ function Teach() {
 	}, [answer]);
 
 	return (
-		<section className="card setting">
-			<h2>고친 말 가르치기</h2>
-			<p className="muted">
-				답할수록 다듬기를 잘 재요. 급하지 않아요. 키보드 o는 맞아요, x는 틀려요,
-				Enter는 건너뛰기. 여기 답은 가사를 바꾸지 않아요.
+		<Card title="고친 말 가르치기">
+			<p className="text-[13px] text-muted-foreground">
+				답할수록 다듬기를 잘 재요. 급하지 않아요. 키보드 <Kbd>o</Kbd>는 맞아요,{" "}
+				<Kbd>x</Kbd>는 틀려요, <Kbd>Enter</Kbd>는 건너뛰기. 여기 답은 가사를
+				바꾸지 않아요.
 			</p>
-			{error && <p className="error">{error}</p>}
 			{todo === null ? null : now ? (
 				<>
-					<div className="change small">
-						<span className="was">{now.before}</span>
-						<svg
-							role="img"
-							aria-label="다음으로 고침"
-							width="24"
-							height="24"
-							viewBox="0 0 24 24"
-						>
-							<path d="M4 12h15M13 6l6 6-6 6" />
-						</svg>
-						<strong className="now">{now.after}</strong>
+					<div className="my-2 flex items-center justify-center gap-4 text-2xl font-semibold">
+						<del className="font-normal text-muted-foreground decoration-2">
+							<span className="sr-only">고치기 전 </span>
+							{now.before}
+						</del>
+						<ArrowRightIcon
+							aria-hidden="true"
+							className="size-5 text-muted-foreground"
+						/>
+						<ins className="text-primary no-underline">
+							<span className="sr-only">고친 뒤 </span>
+							{now.after}
+						</ins>
 					</div>
-					<p className="in-line">“{now.where}”</p>
-					<div className="pair-buttons">
-						<button
-							type="button"
-							className="button secondary"
-							onClick={() => answer(false)}
-						>
+					<p className="text-center">“{now.where}”</p>
+					<p className="text-center text-[13px] text-muted-foreground">
+						{now.songs}곡에서 고쳤어요
+					</p>
+					<div className="grid grid-cols-3 gap-2">
+						<Button variant="secondary" onClick={() => answer(false)}>
 							틀려요
-						</button>
-						<button
-							type="button"
-							className="button secondary"
-							onClick={() => answer(null)}
-						>
+						</Button>
+						<Button variant="ghost" onClick={() => answer(null)}>
 							건너뛰기
-						</button>
-						<button
-							type="button"
-							className="button primary"
-							onClick={() => answer(true)}
-						>
-							맞아요
-						</button>
+						</Button>
+						<Button onClick={() => answer(true)}>맞아요</Button>
 					</div>
 				</>
 			) : (
 				<p>답할 말이 없어요.</p>
 			)}
-			{count > 0 && <p className="muted">이번에 {count}개 답했어요</p>}
-		</section>
+			{count > 0 && (
+				<p className="text-[13px] text-muted-foreground">
+					이번에 {count}개 답했어요
+				</p>
+			)}
+		</Card>
 	);
 }

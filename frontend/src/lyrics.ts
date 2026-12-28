@@ -62,3 +62,8 @@ export function working(
 			return "준비하고 있어요";
 	}
 }
+
+/** 바이트를 GB로. 소수 한 자리. 예: 9.8GB. */
+export function gb(bytes: number): string {
+	return `${(bytes / 1e9).toFixed(1)}GB`;
+}

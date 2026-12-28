@@ -1,5 +1,8 @@
 """가짜 mp3와 그림, 모델 흉내."""
 
+from pathlib import Path
+
+from ptah.ingest import Basket, Planned
 from ptah.polish import Ask
 
 JPEG = b"\xff\xd8\xff\xe0art-"
@@ -28,3 +31,23 @@ def answers(*replies: str) -> Ask:
     """부를 때마다 정한 답을 차례로 내는 모델."""
     left = iter(replies)
     return lambda prompt, text: next(left)
+
+
+def files(folder: Path) -> list[Path]:
+    """폴더 안의 파일 전부. 사용자가 한꺼번에 고른 것처럼 넘긴다."""
+    return sorted(p for p in folder.iterdir() if p.is_file())
+
+
+def picked(*folders: Path) -> Basket:
+    """폴더들의 파일을 한꺼번에 고른 바구니."""
+    basket = Basket()
+    for folder in folders:
+        basket.add_paths(files(folder))
+    return basket
+
+
+def songs(*folders: Path) -> list[Planned]:
+    """고른 파일로 짝지은 곡. 안 맞는 곡이 있으면 시험이 멈춘다."""
+    plan = picked(*folders).plan()
+    assert plan.ready, [s.problems for s in plan.bad()]
+    return plan.songs

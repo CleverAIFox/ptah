@@ -1,34 +1,53 @@
-import { useEffect, useRef, useState } from "react";
-import { Logo } from "../App";
-import { api, type Detail, type Song, type Word } from "../api";
-import { clock } from "../lyrics";
-import { Outbox } from "../outbox";
+import { ArrowRightIcon, CheckIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type Detail, Offline, type Song, type Word } from "@/api";
+import { Button } from "@/components/ui/button";
+import {
+	Empty,
+	EmptyContent,
+	EmptyHeader,
+	EmptyMedia,
+	EmptyTitle,
+} from "@/components/ui/empty";
+import { Kbd } from "@/components/ui/kbd";
+import { Spinner } from "@/components/ui/spinner";
+import { clock } from "@/lyrics";
+import { Outbox } from "@/outbox";
+import { Bar, Cover, said, useFail } from "@/parts";
+import { EditSong } from "./EditSong";
 
 type Item = { kind: "song"; song: Song } | { kind: "word"; word: Word };
 
-/** 확인 필요. 한 번에 하나씩 묻는다. 고친 말의 답은 모아 두었다가 나갈 때 한 번만 보낸다. */
+/**
+ * 확인 필요. 한 번에 하나씩 묻는다. 옮겨 적은 곡은 도장을 찍고, 고친 말은 ←(원래대로)와 →(맞아요)로 답한다.
+ * 답은 모아 두었다가 나갈 때 한 번만 보낸다.
+ */
 export function Review({
-	onEdit,
 	onLeave,
+	onChanged,
 }: {
-	onEdit: (song: Detail) => void;
 	onLeave: (command: string | null) => void;
+	onChanged: (said: string) => void;
 }) {
+	const fail = useFail();
 	const [items, setItems] = useState<Item[] | null>(null);
 	const [at, setAt] = useState(0);
 	const [error, setError] = useState("");
+	const [editing, setEditing] = useState<Detail | null>(null);
 	const box = useRef(new Outbox());
 
 	useEffect(() => {
-		api.review().then(
-			(r) =>
-				setItems([
-					...r.songs.map((song): Item => ({ kind: "song", song })),
-					...r.words.map((word): Item => ({ kind: "word", word })),
-				]),
-			(e: Error) => setError(e.message),
-		);
-	}, []);
+		api
+			.review()
+			.then(
+				(r) =>
+					setItems([
+						...r.songs.map((song): Item => ({ kind: "song", song })),
+						...r.words.map((word): Item => ({ kind: "word", word })),
+					]),
+				fail,
+			);
+	}, [fail]);
 
 	// 모은 답을 보낸다. 서버가 받은 것만 지우고, 도장을 찍은 곡이 있으면 가사부터 mp3까지 한 번 돌린다
 	const flush = () =>
@@ -40,9 +59,11 @@ export function Review({
 		try {
 			onLeave(await flush());
 		} catch (e) {
-			setError(
-				`답을 아직 보내지 못했어요. ${e instanceof Error ? e.message : String(e)} 조금 뒤에 다시 눌러 주세요.`,
-			);
+			if (e instanceof Offline) fail(e);
+			else
+				setError(
+					`답을 아직 보내지 못했어요. ${said(e)} 조금 뒤에 다시 눌러 주세요.`,
+				);
 		}
 	};
 	const flushRef = useRef(flush);
@@ -55,134 +76,168 @@ export function Review({
 		[],
 	);
 
-	if (error && items === null)
-		return <main className="review error">{error}</main>;
-	if (items === null)
-		return <main className="review muted">불러오고 있어요</main>;
-	const now = items[at];
-	const left = items.length - at;
-	const next = () => setAt(at + 1);
+	const now = items?.[at];
+	const left = items ? items.length - at : 0;
+	const next = useCallback(() => setAt((n) => n + 1), []);
+	const answer = useCallback(
+		(right: boolean) => {
+			if (now?.kind !== "word") return;
+			box.current.add({ ...now.word, right });
+			next();
+		},
+		[now, next],
+	);
+	useEffect(() => {
+		const key = (e: KeyboardEvent) => {
+			if (editing) return;
+			if (e.key === "ArrowLeft") answer(false);
+			else if (e.key === "ArrowRight") answer(true);
+		};
+		window.addEventListener("keydown", key);
+		return () => window.removeEventListener("keydown", key);
+	}, [answer, editing]);
 
-	if (!now) {
-		return (
-			<main className="review done">
-				<Logo size={128} />
-				<h1>다 봤어요</h1>
-				<button type="button" className="button primary large" onClick={leave}>
-					보관함으로
-				</button>
-			</main>
-		);
-	}
+	const stamp = async (song: Song) => {
+		try {
+			await api.verify([song.id]);
+			box.current.stamp();
+			next();
+		} catch (e) {
+			if (e instanceof Offline) fail(e);
+			else setError(said(e));
+		}
+	};
+	const edit = async (song: Song) => {
+		try {
+			setEditing(await api.song(song.id));
+		} catch (e) {
+			fail(e);
+		}
+	};
+
 	return (
-		<main className="review">
-			{error && (
-				<p className="error" role="alert">
-					{error}
-				</p>
-			)}
-			<div className="card ask">
-				{now.kind === "song" ? (
-					<>
-						<div>
-							<p className="muted">{left}개 남았어요</p>
-							<h1>옮겨 적은 게 맞나요?</h1>
+		<>
+			<Bar title="확인 필요" sub={left ? `${left}개 남음` : undefined}>
+				<Button variant="ghost" onClick={leave}>
+					나중에
+				</Button>
+			</Bar>
+			<div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-24">
+				{error && (
+					<p role="alert" className="mb-6 font-medium text-destructive">
+						{error}
+					</p>
+				)}
+				{items === null ? (
+					<Spinner aria-label="불러오고 있어요" />
+				) : now?.kind === "word" ? (
+					<div className="flex w-full max-w-md flex-col items-center text-center">
+						<p className="text-muted-foreground">이렇게 고친 게 맞나요?</p>
+						<div className="my-7 flex items-center gap-5 text-4xl font-semibold">
+							<del className="font-normal text-muted-foreground line-through decoration-2">
+								<span className="sr-only">고치기 전 </span>
+								{now.word.before}
+							</del>
+							<ArrowRightIcon
+								aria-hidden="true"
+								className="size-6 text-muted-foreground"
+							/>
+							<ins className="text-primary no-underline">
+								<span className="sr-only">고친 뒤 </span>
+								{now.word.after}
+							</ins>
 						</div>
-						<img className="cover-ask" src={now.song.art} alt="앨범아트" />
-						<dl className="facts">
-							<dt>곡명</dt>
-							<dd>{now.song.title}</dd>
-							<dt>가수</dt>
+						<p className="text-base">“{now.word.line}”</p>
+						{now.word.where && (
+							<p className="mt-1 text-[13px] text-muted-foreground">
+								{now.word.where}
+							</p>
+						)}
+						<div className="mt-9 grid w-full grid-cols-2 gap-3">
+							<Button
+								variant="secondary"
+								size="lg"
+								onClick={() => answer(false)}
+							>
+								원래대로 <Kbd>←</Kbd>
+							</Button>
+							<Button size="lg" onClick={() => answer(true)}>
+								맞아요{" "}
+								<Kbd className="bg-transparent text-inherit ring-1 ring-current/40">
+									→
+								</Kbd>
+							</Button>
+						</div>
+					</div>
+				) : now?.kind === "song" ? (
+					<div className="flex w-full max-w-md flex-col items-center text-center">
+						<p className="text-muted-foreground">옮겨 적은 게 맞나요?</p>
+						<Cover
+							src={now.song.art}
+							className="my-6 aspect-square w-40 rounded-2xl shadow-xl"
+						/>
+						<dl className="grid w-full grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-left text-base">
+							<dt className="text-muted-foreground">곡명</dt>
+							<dd className="font-medium">{now.song.title}</dd>
+							<dt className="text-muted-foreground">가수</dt>
 							<dd>{now.song.artist}</dd>
-							<dt>앨범</dt>
+							<dt className="text-muted-foreground">앨범</dt>
 							<dd>{now.song.album}</dd>
-							<dt>길이</dt>
-							<dd>{clock(now.song.seconds)}</dd>
+							<dt className="text-muted-foreground">길이</dt>
+							<dd className="tabular-nums">{clock(now.song.seconds)}</dd>
 						</dl>
-						<div className="pair-buttons">
-							<button
-								type="button"
-								className="button secondary large"
-								onClick={async () => {
-									// 모은 답은 이 화면을 떠날 때 보낸다
-									try {
-										onEdit(await api.song(now.song.id));
-									} catch (e) {
-										setError(e instanceof Error ? e.message : String(e));
-									}
-								}}
+						<div className="mt-9 grid w-full grid-cols-2 gap-3">
+							<Button
+								variant="secondary"
+								size="lg"
+								onClick={() => edit(now.song)}
 							>
 								고치기
-							</button>
-							<button
-								type="button"
-								className="button primary large"
-								onClick={async () => {
-									try {
-										await api.verify([now.song.id]);
-										box.current.stamp();
-										next();
-									} catch (e) {
-										setError(e instanceof Error ? e.message : String(e));
-									}
-								}}
-							>
+							</Button>
+							<Button size="lg" onClick={() => stamp(now.song)}>
 								맞아요
-							</button>
+							</Button>
 						</div>
-					</>
+					</div>
 				) : (
-					<>
-						<div>
-							<p className="muted">{left}개 남았어요</p>
-							<h1>이렇게 고친 게 맞나요?</h1>
-						</div>
-						<div className="change">
-							<span className="was">{now.word.before}</span>
-							<svg
-								role="img"
-								aria-label="다음으로 고침"
-								width="32"
-								height="32"
-								viewBox="0 0 24 24"
-							>
-								<path d="M4 12h15M13 6l6 6-6 6" />
-							</svg>
-							<strong className="now">{now.word.after}</strong>
-						</div>
-						<p className="in-line">
-							“{now.word.line}”
-							<br />
-							<span className="muted">{now.word.where}</span>
-						</p>
-						<div className="pair-buttons">
-							<button
-								type="button"
-								className="button secondary large"
-								onClick={() => {
-									box.current.add({ ...now.word, right: false });
-									next();
-								}}
-							>
-								원래대로
-							</button>
-							<button
-								type="button"
-								className="button primary large"
-								onClick={() => {
-									box.current.add({ ...now.word, right: true });
-									next();
-								}}
-							>
-								맞아요
-							</button>
-						</div>
-					</>
+					<Empty className="border-0">
+						<EmptyHeader>
+							<EmptyMedia variant="icon">
+								<CheckIcon />
+							</EmptyMedia>
+							<EmptyTitle>다 봤어요</EmptyTitle>
+						</EmptyHeader>
+						<EmptyContent>
+							<Button onClick={leave}>보관함으로</Button>
+						</EmptyContent>
+					</Empty>
 				)}
 			</div>
-			<button type="button" className="link" onClick={leave}>
-				나중에 할게요
-			</button>
-		</main>
+			<EditSong
+				song={editing}
+				onClose={() => setEditing(null)}
+				onSaved={(did) => {
+					const id = editing?.id;
+					setEditing(null);
+					onChanged(did || "고쳤어요");
+					// 고친 값으로 다시 묻는다
+					if (id !== undefined)
+						api
+							.song(id)
+							.then(
+								(song) =>
+									setItems(
+										(list) =>
+											list?.map((it) =>
+												it.kind === "song" && it.song.id === id
+													? { kind: "song", song }
+													: it,
+											) ?? null,
+									),
+								fail,
+							);
+				}}
+			/>
+		</>
 	);
 }

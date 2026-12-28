@@ -1,19 +1,33 @@
+import { SparklesIcon } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, type NewVersion as Found } from "../api";
+import { api, type NewVersion as Found } from "@/api";
+import {
+	Alert,
+	AlertAction,
+	AlertDescription,
+	AlertTitle,
+} from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 
-/** 앱이 켜질 때 한 번 새 판을 묻는다. 있으면 알리고, 누를 때만 바꾼다. 인터넷이 없으면 조용하다. */
-export function NewVersion() {
+/**
+ * 새 판을 한 번 묻는다. 맥 앱 창에서만 묻고, 인터넷이 없으면 조용하다.
+ * 바꾸기는 누를 때만 한다.
+ */
+export function useNewVersion() {
 	const [found, setFound] = useState<Found | null>(null);
+	const [inApp, setInApp] = useState<boolean | null>(null);
 	const [said, setSaid] = useState("");
 	const [busy, setBusy] = useState(false);
 	useEffect(() => {
 		api
 			.inApp()
-			.then(({ app }) => (app ? api.newVersion() : null))
-			.then((v) => v?.new && setFound(v))
+			.then(({ app }) => {
+				setInApp(app);
+				return app ? api.newVersion() : null;
+			})
+			.then((v) => v && setFound(v))
 			.catch(() => {});
 	}, []);
-	if (!found?.new) return null;
 	const install = async () => {
 		setBusy(true);
 		try {
@@ -31,19 +45,31 @@ export function NewVersion() {
 			setBusy(false);
 		}
 	};
+	return { found, inApp, said, busy, install };
+}
+
+/** 새 판 알림. 있을 때만 화면 위에 띄운다. */
+export function NewVersion() {
+	const { found, said, busy, install } = useNewVersion();
+	if (!found?.new) return null;
 	return (
-		<div className="notice new-version" role="status">
-			<span>{said || `새 버전이 있어요 (${found.now} → ${found.new})`}</span>
-			{!said && (
-				<button
-					type="button"
-					className="button primary"
-					disabled={busy}
-					onClick={install}
-				>
-					{busy ? "바꾸는 중" : "바꾸기"}
-				</button>
-			)}
+		<div className="px-6 pt-3">
+			<Alert role="status">
+				<SparklesIcon />
+				<AlertTitle>
+					{said || `새 버전이 있어요 (${found.now} → ${found.new})`}
+				</AlertTitle>
+				{found.notes && !said && (
+					<AlertDescription>{found.notes}</AlertDescription>
+				)}
+				{!said && (
+					<AlertAction>
+						<Button size="sm" disabled={busy} onClick={install}>
+							{busy ? "바꾸는 중" : "바꾸기"}
+						</Button>
+					</AlertAction>
+				)}
+			</Alert>
 		</div>
 	);
 }

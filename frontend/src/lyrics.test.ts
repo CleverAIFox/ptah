@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bare, clock, hours, seconds, topArtists, working } from "./lyrics";
+import { bare, clock, gb, hours, seconds, topArtists, working } from "./lyrics";
 
 describe("clock and seconds", () => {
 	it("writes and reads minutes and seconds", () => {
@@ -38,5 +38,12 @@ describe("working", () => {
 	it("says what is going on in plain words", () => {
 		expect(working("lyrics", 3, 100)).toBe("가사를 다듬고 있어요 (3/100)");
 		expect(working("mp3", 0, null)).toBe("mp3를 만들고 있어요");
+	});
+});
+
+describe("gb", () => {
+	it("writes one decimal place", () => {
+		expect(gb(9.8e9)).toBe("9.8GB");
+		expect(gb(9_049_999_999)).toBe("9.0GB");
 	});
 });

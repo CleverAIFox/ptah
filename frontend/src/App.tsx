@@ -1,59 +1,74 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type Detail, type Job, type Song, type Status } from "./api";
-import { working } from "./lyrics";
-import { AddSong } from "./screens/AddSong";
-import { CloseAsk } from "./screens/CloseAsk";
-import { NewVersion } from "./screens/NewVersion";
-import { Review } from "./screens/Review";
-import { Settings } from "./screens/Settings";
-import { Empty, Library } from "./screens/Songs";
-import { useJob } from "./useJob";
+import { CircleAlertIcon, XIcon } from "lucide-react";
+import { type CSSProperties, useCallback, useEffect, useState } from "react";
+import {
+	api,
+	type Job,
+	Offline as OfflineError,
+	type Song,
+	type Status,
+} from "@/api";
+import {
+	AlertDialog,
+	AlertDialogCancel,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogHeader,
+	AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
+import { Spinner } from "@/components/ui/spinner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { gb } from "@/lyrics";
+import { Fail, said } from "@/parts";
+import { Add } from "@/screens/AddSong";
+import { CloseAsk } from "@/screens/CloseAsk";
+import { NewVersion } from "@/screens/NewVersion";
+import { Offline } from "@/screens/Offline";
+import { Review } from "@/screens/Review";
+import { Settings } from "@/screens/Settings";
+import { Side, type View } from "@/screens/Side";
+import { Library } from "@/screens/Songs";
+import { useJob } from "@/useJob";
 
-/** 화면을 만들 때 aind의 고정 커밋에서 받아 넣은 로고(brand.ts). 인터넷 없이도 뜬다. */
-const LOGO = "/brand/ptah";
+/** 넘겨도 돼요를 고르면 다시 시작할 수 있는 일. */
+const RESTART = ["ingest", "run", "finish", "lyrics"] as const;
+type Restart = (typeof RESTART)[number];
+const canRestart = (c: Job["command"]): c is Restart =>
+	(RESTART as readonly string[]).includes(c);
 
-export type Screen =
-	| { name: "library" }
-	| { name: "add" }
-	| { name: "edit"; song: Detail }
-	| { name: "review" }
-	| { name: "settings" };
-
-/** 로고. 어두운 화면에서는 어두운 판을 쓴다(운영체제를 따른다). */
-export function Logo({ size }: { size: number }) {
-	return (
-		<picture>
-			<source
-				srcSet={`${LOGO}-dark.svg`}
-				media="(prefers-color-scheme: dark)"
-			/>
-			<img src={`${LOGO}-light.svg`} alt="" width={size} height={size} />
-		</picture>
-	);
-}
-
-/** 화면 다섯: 보관함, 노래 넣기(고치기), 확인 필요, 설정, 0곡일 때. */
+/** 화면: 왼쪽 메뉴, 가운데 보관함·노래 넣기·확인 필요·설정. 첫 화면은 보관함이다(ADR-0012). */
 export function App() {
-	const [screen, setScreen] = useState<Screen>({ name: "library" });
+	const [view, setView] = useState<View>("library");
+	const [q, setQ] = useState("");
 	const [songs, setSongs] = useState<Song[] | null>(null);
 	const [status, setStatus] = useState<Status | null>(null);
-	const [q, setQ] = useState("");
-	const [toast, setToast] = useState("");
+	const [offline, setOffline] = useState(false);
 	const [error, setError] = useState("");
+	const [toast, setToast] = useState("");
+	const [over, setOver] = useState<Job | null>(null);
+	/** 다시 해 보기를 누를 때마다 는다. 화면을 새로 그려 다시 읽게 한다 */
+	const [tries, setTries] = useState(0);
 
-	const load = useCallback(() => {
-		api.songs().then(setSongs, (e: Error) => setError(e.message));
-		api.status().then(setStatus, () => {});
+	const fail = useCallback((e: unknown) => {
+		if (e instanceof OfflineError) setOffline(true);
+		else setError(said(e));
 	}, []);
+	const load = useCallback(() => {
+		api.songs().then(setSongs, fail);
+		api.status().then(setStatus, fail);
+	}, [fail]);
 	const finished = useCallback(
 		(job: Job) => {
 			load();
-			if (job.problems.length) setError(failed(job));
-			else setToast("다 됐어요");
+			if (job.over) setOver(job);
+			else if (job.code === 0) setToast("다 됐어요");
+			else if (job.problems.length) setError(failed(job));
 		},
 		[load],
 	);
-	const { job, running, watch } = useJob(finished);
+	const { job, watch, close } = useJob(finished);
 	useEffect(load, [load]);
 	useEffect(() => {
 		if (!toast) return;
@@ -61,135 +76,164 @@ export function App() {
 		return () => clearTimeout(timer);
 	}, [toast]);
 
-	const go = (next: Screen) => {
+	const go = (next: View, query = "") => {
 		setError("");
-		setScreen(next);
+		setView(next);
+		setQ(query);
 		load();
 	};
 	const started = (command: string | null) => {
 		if (command) watch();
 	};
-	const importFolder = async () => {
+	const retry = () => {
+		setOffline(false);
+		setError("");
+		setTries((n) => n + 1);
+		load();
+	};
+	const restart = async () => {
+		const was = over;
+		setOver(null);
+		if (!was || !canRestart(was.command)) return;
 		try {
-			started((await api.importFolder()).command);
+			started((await api.start(was.command, true)).command);
 		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e));
+			fail(e);
 		}
 	};
 
-	const hasSongs = (songs?.length ?? 0) > 0;
-	const library = screen.name === "library";
 	return (
-		<div className="page">
-			<header className="top">
-				<button
-					type="button"
-					className="brand"
-					aria-label="보관함으로"
-					onClick={() => go({ name: "library" })}
+		<Fail.Provider value={fail}>
+			<TooltipProvider>
+				<SidebarProvider
+					style={{ "--sidebar-width": "15rem" } as CSSProperties}
+					className="h-svh min-h-0"
 				>
-					<Logo size={44} />
-					<span>Ptah</span>
-				</button>
-				{library && hasSongs && (
-					<label className="search">
-						<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24">
-							<circle cx="11" cy="11" r="7" />
-							<path d="M16.5 16.5 21 21" />
-						</svg>
-						<input
-							type="search"
-							aria-label="노래 찾기"
-							placeholder="곡명, 가수, 앨범 찾기"
-							value={q}
-							onChange={(e) => setQ(e.target.value)}
-						/>
-					</label>
-				)}
-				<div className="top-actions">
-					{running && job && (
-						<span className="working" role="status">
-							{working(job.stage, job.done, job.total)}
-						</span>
-					)}
-					{(status?.review ?? 0) > 0 && screen.name !== "review" && (
-						<button
-							type="button"
-							className="button notice"
-							onClick={() => go({ name: "review" })}
-						>
-							확인 필요 {status?.review}
-						</button>
-					)}
-					{hasSongs && library && (
-						<button
-							type="button"
-							className="button primary"
-							onClick={() => go({ name: "add" })}
-						>
-							노래 넣기
-						</button>
-					)}
-					<button
-						type="button"
-						className="icon"
-						aria-label="설정"
-						onClick={() => go({ name: "settings" })}
+					<Side
+						view={view}
+						q={q}
+						go={go}
+						songs={offline ? null : songs}
+						status={offline ? null : status}
+						job={job}
+						onStop={async () => {
+							await api.stop();
+						}}
+						onClose={close}
+					/>
+					<SidebarInset className="min-h-0 min-w-0 overflow-hidden">
+						{offline ? (
+							<Offline onRetry={retry} />
+						) : (
+							<Main key={tries}>
+								<NewVersion />
+								{error && (
+									<div className="px-6 pt-3">
+										<div
+											role="alert"
+											className="flex items-start gap-2.5 rounded-2xl border px-4 py-3 text-destructive"
+										>
+											<CircleAlertIcon
+												aria-hidden="true"
+												className="mt-0.5 size-4 shrink-0"
+											/>
+											<p className="flex-1">{error}</p>
+											<Button
+												variant="ghost"
+												size="icon-xs"
+												aria-label="알림 닫기"
+												onClick={() => setError("")}
+											>
+												<XIcon />
+											</Button>
+										</div>
+									</div>
+								)}
+								{view === "library" &&
+									(songs === null ? (
+										<div className="flex flex-1 items-center justify-center">
+											{!error && <Spinner aria-label="불러오고 있어요" />}
+										</div>
+									) : (
+										<Library
+											songs={songs}
+											status={status}
+											q={q}
+											setQ={setQ}
+											onAdd={() => go("add")}
+											onChanged={(text) => {
+												setToast(text);
+												load();
+											}}
+											onStarted={started}
+										/>
+									))}
+								{view === "add" && (
+									<Add
+										onStarted={(command) => {
+											started(command);
+											go("library");
+										}}
+										onBack={() => go("library")}
+									/>
+								)}
+								{view === "review" && (
+									<Review
+										onLeave={(command) => {
+											started(command);
+											go("library");
+										}}
+										onChanged={(text) => {
+											setToast(text);
+											load();
+										}}
+									/>
+								)}
+								{view === "settings" && <Settings />}
+							</Main>
+						)}
+					</SidebarInset>
+				</SidebarProvider>
+				{toast && (
+					<div
+						role="status"
+						className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-foreground px-4 py-2 text-background shadow-lg"
 					>
-						<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24">
-							<circle cx="12" cy="12" r="3.2" />
-							<path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" />
-						</svg>
-					</button>
-				</div>
-			</header>
-			<NewVersion />
-			{error && (
-				<p className="error" role="alert">
-					{error}
-				</p>
-			)}
-			{library && songs !== null && !hasSongs && (
-				<Empty onAdd={() => go({ name: "add" })} onImport={importFolder} />
-			)}
-			{library && hasSongs && songs && status && (
-				<Library
-					songs={songs}
-					status={status}
-					q={q}
-					setQ={setQ}
-					onEdit={(song) => go({ name: "edit", song })}
-				/>
-			)}
-			{(screen.name === "add" || screen.name === "edit") && (
-				<AddSong
-					song={screen.name === "edit" ? screen.song : null}
-					onDone={(said) => {
-						setToast(said);
-						go({ name: "library" });
-					}}
-					onCancel={() => go({ name: "library" })}
-					onImport={importFolder}
-				/>
-			)}
-			{screen.name === "review" && (
-				<Review
-					onEdit={(song) => go({ name: "edit", song })}
-					onLeave={(command) => {
-						started(command);
-						go({ name: "library" });
-					}}
-				/>
-			)}
-			{screen.name === "settings" && <Settings />}
-			{toast && (
-				<div className="toast" role="status">
-					{toast}
-				</div>
-			)}
-			<CloseAsk />
-		</div>
+						{toast}
+					</div>
+				)}
+				<AlertDialog
+					open={over !== null}
+					onOpenChange={(o) => !o && setOver(null)}
+				>
+					<AlertDialogContent>
+						<AlertDialogHeader>
+							<AlertDialogTitle>
+								용량이 {gb(status?.usage.block ?? 9.8e9)}를 넘어요. 넘겨도 돼요?
+							</AlertDialogTitle>
+							<AlertDialogDescription>
+								{over && !canRestart(over.command)
+									? "이 일은 다시 시작할 수 없어요. 용량을 줄인 뒤 다시 해 주세요."
+									: "넘기면 남은 것을 이어서 올려요. 취소하면 올리지 않고 그대로 둬요."}
+							</AlertDialogDescription>
+						</AlertDialogHeader>
+						<AlertDialogFooter>
+							<AlertDialogCancel>취소</AlertDialogCancel>
+							{over && canRestart(over.command) && (
+								<Button onClick={restart}>넘겨도 돼요</Button>
+							)}
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
+				<CloseAsk />
+			</TooltipProvider>
+		</Fail.Provider>
 	);
+}
+
+/** 가운데 화면 틀. 다시 해 보기 때 새로 그리도록 key를 받는다. */
+function Main({ children }: { children: React.ReactNode }) {
+	return <div className="flex min-h-0 flex-1 flex-col">{children}</div>;
 }
 
 /** 실패를 사람 말로. 무엇이 안 됐고 무엇을 하면 되는지. */

@@ -1,8 +1,7 @@
-"""명령줄 입구. DB를 바꾼 명령은 끝에 SSD로 백업한다."""
+"""명령줄 입구. 화면과 같은 함수를 부른다. 원본은 Cloudflare에 있다(ADR-0011)."""
 
 import argparse
 import io
-import sqlite3
 import sys
 import threading
 from collections import Counter
@@ -10,11 +9,12 @@ from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
 
-from . import db, golden
-from .finish import finish_all, strangers
+from . import cloud, golden
+from .cloud import CloudProblem, Store
+from .export import existing, export, finished
+from .finish import finish_all
 from .gemma import JUDGE, MODEL, ModelOff, ask_gemma, ask_judge, serving, unload
-from .home import NoHome, find_home, folders, set_folders
-from .inbox import Problem, read_inbox
+from .ingest import Basket, Planned, Problem
 from .judge import VERDICTS, judge_all
 from .register import (
     changes,
@@ -26,8 +26,10 @@ from .register import (
     unverified,
     verify,
 )
+from .turn import Busy, one_at_a_time
 
 type Say = Callable[[str], None]  # 명령의 출력. 화면은 진행 기록에 모은다
+type Progress = Callable[[str, int, int | None], None]  # (지금 곡, 한 수, 모두)
 
 # 앱 창에서 "지금 멈추기"를 고르면 선다. 곡과 곡 사이에서 서므로 끝난 곡은 남는다
 STOP = threading.Event()
@@ -38,155 +40,240 @@ def _stop_here() -> None:
         raise KeyboardInterrupt
 
 
-def _home_or_none() -> Path | None:
-    try:
-        return find_home()
-    except NoHome:
-        return None
+def _quiet(_name: str, _done: int, _total: int | None) -> None:
+    return None
 
 
 def _up(say: Say = print) -> int:
-    home = _home_or_none()
-    say(f"✓ DB: {db.prepare(home)}")
-    with db.connect() as conn:
-        row = conn.execute(
-            "SELECT count(*), count(*) FILTER (WHERE verified_at IS NULL),"
-            " count(*) FILTER (WHERE lyrics_made IS NULL) FROM track"
-        ).fetchone()
+    store = cloud.connect()
+    gone = store.cleanup()
+    row = store.one("status")
     assert row is not None
-    say(f"✓ 곡 {row[0]}, 확인할 곡 {row[1]}, 다듬을 가사 {row[2]}")
-    dumps = db.backups(home) if home else []
-    say(f"✓ 마지막 백업 {dumps[-1].name}" if dumps else "! 백업이 없습니다")
+    say(
+        f"✓ 곡 {row['songs']}, 확인할 곡 {row['unverified']},"
+        f" 다듬을 가사 {row['unpolished']}"
+    )
+    used = store.usage()
+    say(
+        f"✓ 파일 {used['files']}개, {used['bytes'] / 1e9:.2f}GB"
+        f" (막는 한도 {used['block'] / 1e9:.1f}GB)"
+    )
+    if gone["deleted"]:
+        say(f"✓ 7일 넘게 쓰지 않은 파일 {gone['deleted']}개를 지움")
     return 0
 
 
-def _add(folder: Path | None, write: bool, say: Say = print) -> int:
-    home = find_home()
-    report = read_inbox(folder or folders(home).raw)
-    for no, name, why in report.problems:
-        say(f"✕ {no}번째 줄 {name}: {why}")
+def known(store: Store) -> set[tuple[str, str]]:
+    """보관함에 있는 곡의 (가수, 곡명) 소문자 열쇠."""
+    return {(r["artist"].lower(), r["title"].lower()) for r in store.rows("songs")}
+
+
+def ingest(
+    basket: Basket,
+    write: bool,
+    say: Say = print,
+    *,
+    over: bool = False,
+    progress: Progress = _quiet,
+) -> int:
+    """모은 파일로 곡을 넣는다. 안 맞는 곡이 하나라도 있으면 아무것도 넣지 않는다.
+
+    Raises:
+        cloud.Over: R2 사용량이 한도를 넘는다. over를 참으로 다시 부르면 넘긴다.
+    """
+    store = cloud.connect()
+    plan = basket.plan(known(store))
+    for name, why in plan.refused:
+        say(f"✕ {name}: {why}")
+    for s in plan.bad():
+        title = f"{s.entry.artist} - {s.entry.title}" if s.entry else s.line
+        for why in s.problems:
+            say(f"✕ {title}: {why}")
+    for p in plan.files:
+        if p.id in plan.unused:
+            say(f"! 짝이 없는 파일: {p.name}")
+    if not plan.ready:
+        bad = len(plan.bad())
+        say(f"{bad}곡이 안 맞아요. 아직 넣지 않았어요" if bad else "넣을 곡이 없어요")
+        return 1
     if not write:
-        ok, bad = len(report.songs), len(report.problems)
-        say(f"넣을 곡 {ok}, 고칠 곡 {bad}. 저장하려면 --write")
+        say(f"넣을 곡 {len(plan.songs)}. 넣으려면 --write")
         return 0
+    if not over:
+        _check_room(store, plan.songs)
     done: Counter[str] = Counter()
-    with db.connect() as conn:
-        for song in report.songs:
-            try:
-                done[save(conn, song)] += 1
-            except sqlite3.IntegrityError as e:
-                done["실패"] += 1
-                name = f"{song.entry.artist} - {song.entry.title}"
-                say(f"✕ {name}: DB가 거부했습니다. {e}")
-    counts = ", ".join(
-        f"{k} {done[k]}" for k in ("새로 넣음", "고침", "그대로", "실패")
-    )
-    say(f"{counts}, 못 읽음 {len(report.problems)}")
-    if done["새로 넣음"] or done["고침"]:
-        say(f"✓ 백업 {db.backup(home).name}")
-    return 1 if done["실패"] or report.problems else 0
+    total = len(plan.songs)
+    for no, s in enumerate(plan.songs, 1):
+        _stop_here()
+        assert s.entry is not None
+        name = f"{s.entry.artist} - {s.entry.title}"
+        progress(name, no - 1, total)
+        try:
+            done[save(store, s, over=over)] += 1
+        except cloud.Refused:
+            done["실패"] += 1
+            say(
+                f"✕ {name}: 같은 곡이 이미 있거나"
+                " 적은 값이 규칙에 맞지 않아 넣지 않았어요"
+            )
+        except Problem as e:
+            done["실패"] += 1
+            say(f"✕ {name}: {e}")
+        progress(name, no, total)
+    say(", ".join(f"{k} {done[k]}" for k in ("새로 넣음", "고침", "그대로", "실패")))
+    return 1 if done["실패"] else 0
 
 
-def _unjudged(conn: db.Conn) -> int:
-    row = conn.execute(
-        "SELECT count(*) FROM lyrics_edit WHERE applied AND verdict IS NULL"
-    ).fetchone()
-    return row[0] if row else 0
+def _check_room(store: Store, songs: list[Planned]) -> None:
+    """올리기 전에 한도를 본다. 넘으면 한 곡도 넣지 않는다.
+
+    Raises:
+        cloud.Over: 올릴 파일을 더하면 한도를 넘는다.
+    """
+    used = store.usage()
+    paths = {p.path for s in songs for p in (s.mp3, s.art) if p and p.path}
+
+    def size(path: Path) -> int:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0  # 넣을 때 까닭을 보인다
+
+    if used["bytes"] + sum(size(p) for p in paths) <= used["block"]:
+        return
+    # 이미 올린 파일은 다시 올리지 않으니 빼고 센다. 한도 가까이에서만 지문을 잰다
+    new = 0
+    for path in paths:
+        try:
+            if store.one("file", file_key=cloud.sha256_file(path)) is None:
+                new += size(path)
+        except OSError:
+            continue
+    if used["bytes"] + new > used["block"]:
+        raise cloud.Over(cloud.OVER)
 
 
-def _lyrics(limit: int | None = None, say: Say = print) -> int:
-    home = find_home()
+def _add(paths: list[Path], write: bool, say: Say = print, over: bool = False) -> int:
+    basket = Basket()
+    basket.add_paths(paths)
+    return ingest(basket, write, say, over=over)
+
+
+def _unjudged(store: Store) -> int:
+    row = store.one("unjudged")
+    return int(row["n"]) if row else 0
+
+
+def _lyrics(
+    limit: int | None = None, say: Say = print, progress: Progress = _quiet
+) -> int:
+    store = cloud.connect()
     changed = failed = judged = 0
     stopped = ""
     model = f"{MODEL} {JUDGE}"
-    with db.connect() as conn:
-        # 띄어쓰기와 줄 규칙만 바뀐 곡은 모델 없이 다시 만든다
-        if redone := relayout_all(conn, model):
-            say(f"다시 만든 곡 {redone} (모델 없이)")
-        if not polish_left(conn, model) and not _unjudged(conn):
-            if redone:
-                say(f"✓ 백업 {db.backup(home).name}")
-            return 0
-        total = polish_left(conn, model)
-        if limit is not None:
-            total = min(total, limit)
-        try:
-            with serving():
-                songs = islice(polish_all(conn, ask_gemma(), model), limit)
-                for no, song in enumerate(songs, 1):
-                    _stop_here()
-                    if song.result is None:
-                        failed += 1
-                        say(f"✕ {no}/{total} {song.name}: {song.why}")
-                        continue
-                    changed += 1
-                    say(f"✓ {no}/{total} {song.name}")
-                if changed:
-                    unload(MODEL)
-                asks = _unjudged(conn)
-                for judged, one in enumerate(judge_all(conn, ask_judge()), 1):
-                    _stop_here()
-                    say(
-                        f"{judged}/{asks} {one.verdict}"
-                        f"  {one.before} → {one.after}  ({one.name})"
-                    )
-                if judged:
-                    unload(JUDGE)
-        except ModelOff as e:
-            stopped = f"✕ {e}. 고치고 다시 돌리면 이어서 합니다"
-        except KeyboardInterrupt:
-            stopped = "! 멈췄습니다. 다시 돌리면 이어서 합니다"
-    if changed or judged:
-        say(f"✓ 백업 {db.backup(home).name}")
+    # 띄어쓰기와 줄 규칙만 바뀐 곡은 모델 없이 다시 만든다
+    if redone := relayout_all(store, model):
+        say(f"다시 만든 곡 {redone} (모델 없이)")
+    if not polish_left(store, model) and not _unjudged(store):
+        return 0
+    total = polish_left(store, model)
+    if limit is not None:
+        total = min(total, limit)
+    try:
+        with serving():
+            songs = islice(polish_all(store, ask_gemma(), model), limit)
+            for no, song in enumerate(songs, 1):
+                _stop_here()
+                progress(song.name, no, total)
+                if song.result is None:
+                    failed += 1
+                    say(f"✕ {no}/{total} {song.name}: {song.why}")
+                    continue
+                changed += 1
+                say(f"✓ {no}/{total} {song.name}")
+            if changed:
+                unload(MODEL)
+            asks = _unjudged(store)
+            for judged, one in enumerate(judge_all(store, ask_judge()), 1):
+                _stop_here()
+                progress(one.name, judged, asks)
+                say(
+                    f"{judged}/{asks} {one.verdict}"
+                    f"  {one.before} → {one.after}  ({one.name})"
+                )
+            if judged:
+                unload(JUDGE)
+    except ModelOff as e:
+        stopped = f"✕ {e}. 고치고 다시 돌리면 이어서 해요"
+    except KeyboardInterrupt:
+        stopped = "! 멈췄어요. 다시 돌리면 이어서 해요"
     if stopped:
         say(stopped)
     return 1 if failed or stopped else 0
 
 
-def _mp3(say: Say = print) -> int:
-    where = folders(find_home())
+def _mp3(say: Say = print, progress: Progress = _quiet) -> int:
+    from .finish import ready
+
+    store = cloud.connect()
     did: Counter[str] = Counter()
-    with db.connect() as conn:
-        try:
-            for made in finish_all(conn, where):
-                _stop_here()
-                did[made.did] += 1
-                for note in made.notes:
-                    say(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
-        except KeyboardInterrupt:
-            say("! 멈췄습니다. 다시 돌리면 이어서 합니다")
-            return 1
-        for name in strangers(conn, where):
-            say(f"! DB에 없는 파일: {name}")
+    todo = ready(store)
+    try:
+        for no, made in enumerate(finish_all(store, todo), 1):
+            _stop_here()
+            progress(made.name, no, len(todo))
+            did[made.did] += 1
+            for note in made.notes:
+                say(f"{'✕' if made.did == '실패' else '!'} {made.name}: {note}")
+    except KeyboardInterrupt:
+        say("! 멈췄어요. 다시 돌리면 이어서 해요")
+        return 1
     say(", ".join(f"{k} {did[k]}" for k in ("만듦", "고침", "그대로", "실패")))
     return 1 if did["실패"] else 0
 
 
-def _run(say: Say = print) -> int:
+def _run(paths: list[Path], say: Say = print) -> int:
     """넣고, 확인 도장이 있는 곡만 완성까지 간다."""
-    bad = [
-        _add(None, True, say=say),
-        _lyrics(say=say),
-        _mp3(say=say),
-    ]
-    with db.connect() as conn:
-        left = len(unverified(conn))
+    bad = [_add(paths, True, say=say) if paths else 0, _lyrics(say=say), _mp3(say=say)]
+    left = len(unverified(cloud.connect()))
     if left:
-        say(f"! 확인을 기다리는 곡 {left}. just ptah unverified로 봅니다")
+        say(f"! 확인을 기다리는 곡 {left}. ptah unverified로 봐요")
     return 1 if any(bad) or left else 0
 
 
-def _folders(paths: list[Path], say: Say = print) -> int:
-    home = find_home()
-    where = set_folders(home, *paths) if paths else folders(home)
-    say(f"가져올 곳 {where.raw}")
-    say(f"완성할 곳 {where.done}")
-    return 0
+def export_songs(
+    folder: Path,
+    ids: list[int] | None,
+    overwrite: bool,
+    say: Say = print,
+    progress: Progress = _quiet,
+) -> int:
+    """완성본을 폴더로 받는다. 덮어쓰지 않으면 이미 있는 파일은 건너뛴다."""
+    store = cloud.connect()
+    items = finished(store, ids)
+    if not items:
+        say("✕ 내보낼 완성 mp3가 없어요")
+        return 1
+    did: Counter[str] = Counter()
+    for no, sent in enumerate(export(store, items, folder, overwrite=overwrite), 1):
+        _stop_here()
+        progress(sent.name, no, len(items))
+        did[sent.did] += 1
+        if sent.why:
+            say(f"{'✕' if sent.did == '실패' else '!'} {sent.name}: {sent.why}")
+    say(", ".join(f"{k} {did[k]}" for k in ("받음", "건너뜀", "실패")))
+    return 1 if did["실패"] else 0
+
+
+def _export(folder: Path, ids: list[int], overwrite: bool, say: Say = print) -> int:
+    items = finished(cloud.connect(), ids or None)
+    if (clash := existing(items, folder)) and not overwrite:
+        say(f"! 이미 있는 파일 {len(clash)}개는 건너뛰어요. 바꾸려면 --overwrite")
+    return export_songs(folder, ids or None, overwrite, say)
 
 
 def _changes(say: Say = print) -> int:
-    with db.connect() as conn:
-        found = changes(conn)
+    found = changes(cloud.connect())
     for c in found:
         mark = "? " if c.unsure else ""
         say(f"{mark}{c.before} → {c.after}  ({c.songs}곡)  {c.where}")
@@ -198,8 +285,7 @@ def _label(count: int) -> int:
     """바뀐 말을 하나씩 보여 주고 맞는지 묻는다. 답은 골든셋에 적는다."""
     pairs = golden.read()
     known = {(p.before, p.after) for p in pairs}
-    with db.connect() as conn:
-        todo = [c for c in changes(conn) if (c.before, c.after) not in known]
+    todo = [c for c in changes(cloud.connect()) if (c.before, c.after) not in known]
     done = 0
     try:
         for c in todo[:count]:
@@ -236,31 +322,23 @@ def _golden() -> int:
 
 
 def _unverified(say: Say = print) -> int:
-    with db.connect() as conn:
-        left = unverified(conn)
-    for track_id, line in left:
+    for track_id, line in unverified(cloud.connect()):
         say(f"{track_id}\t{line}")
     return 0
 
 
 def _verify(track_ids: list[int], say: Say = print) -> int:
-    home = find_home()
-    with db.connect() as conn:
-        if missing := verify(conn, track_ids):
-            say(f"✕ 없는 번호라 아무것도 찍지 않았습니다: {missing}")
-            return 1
-        left = len(unverified(conn))
-    say(f"✓ 확인 {len(set(track_ids))}, 남은 곡 {left}")
-    say(f"✓ 백업 {db.backup(home).name}")
+    store = cloud.connect()
+    if missing := verify(store, track_ids):
+        say(f"✕ 없는 번호라 아무것도 찍지 않았어요: {missing}")
+        return 1
+    say(f"✓ 확인 {len(set(track_ids))}, 남은 곡 {len(unverified(store))}")
     return 0
 
 
 def _keep(word: str, say: Say = print) -> int:
-    home = find_home()
-    with db.connect() as conn:
-        again = keep_word(conn, word)
-    say(f"다시 다듬을 곡 {again}. ptah lyrics를 돌리세요")
-    say(f"✓ 백업 {db.backup(home).name}")
+    again = keep_word(cloud.connect(), word)
+    say(f"다시 다듬을 곡 {again}. ptah lyrics를 돌려 주세요")
     return 0
 
 
@@ -271,16 +349,30 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(prog="ptah")
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("up", help="DB를 준비한다. 비어 있으면 백업에서 되살린다")
-    add = sub.add_parser("add", help="노래raw의 곡을 DB에 넣는다")
-    add.add_argument("folder", type=Path, nargs="?", help="기본은 SSD의 노래raw")
-    add.add_argument("--write", action="store_true", help="실제로 저장한다")
+    sub.add_parser(
+        "up", help="Cloudflare에 붙어 곡 수와 사용량을 보고, 안 쓰는 파일을 치운다"
+    )
+    add = sub.add_parser(
+        "add", help="고른 파일(목록, 가사, mp3, 앨범아트)로 곡을 넣는다"
+    )
+    add.add_argument("paths", type=Path, nargs="+", metavar="파일")
+    add.add_argument("--write", action="store_true", help="실제로 넣는다")
+    add.add_argument(
+        "--over", action="store_true", help="사용량 한도(9.8GB)를 넘겨도 올린다"
+    )
     some = sub.add_parser("lyrics", help="아직 다듬지 않은 가사를 다듬는다")
     some.add_argument("--limit", type=int, help="앞에서부터 이만큼만")
     sub.add_parser("mp3", help="다듬은 곡을 완성된 mp3로 만들고 검사한다")
-    sub.add_parser("run", help="넣기, 가사, mp3를 이어서 한다")
-    where = sub.add_parser("folders", help="가져올 곳과 완성할 곳을 보거나 바꾼다")
-    where.add_argument("paths", type=Path, nargs="*", metavar="폴더")
+    run = sub.add_parser("run", help="넣기, 가사, mp3를 이어서 한다")
+    run.add_argument("paths", type=Path, nargs="*", metavar="파일")
+    out = sub.add_parser("export", help="완성된 mp3를 폴더로 받는다")
+    out.add_argument("folder", type=Path)
+    out.add_argument(
+        "track_ids", type=int, nargs="*", metavar="번호", help="없으면 전부"
+    )
+    out.add_argument(
+        "--overwrite", action="store_true", help="같은 이름의 파일을 바꾼다"
+    )
     sub.add_parser("changes", help="가사에서 바뀐 말을 모아 본다")
     keep = sub.add_parser("keep", help="이 말은 늘 이 모양으로 쓴다")
     keep.add_argument("word")
@@ -293,8 +385,6 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="화면을 연다(127.0.0.1에서만)")
     sub.add_parser("app", help="맥 앱 창으로 연다. 창을 닫으면 모두 꺼진다")
     args = ap.parse_args(argv)
-    if args.command == "folders" and len(args.paths) not in (0, 2):
-        ap.error("가져올 곳과 완성할 곳을 함께 적으세요")
     try:
         if args.command == "app":
             from .app import main as app
@@ -309,25 +399,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "up":
             return _up()
         if args.command in _CHANGES_SONGS and (args.command != "add" or args.write):
-            with db.one_at_a_time(f"명령줄의 {args.command}"):
+            with one_at_a_time(f"명령줄의 {args.command}"):
                 return _changing(args)
         return _reading(args)
-    except (NoHome, Problem, FileNotFoundError, db.DbProblem, db.Busy) as e:
+    except cloud.Over as e:
+        print(f"✕ {e}. 넘겨도 되면 --over를 붙여 다시 해 주세요")
+        return 1
+    except (Problem, CloudProblem, Busy) as e:
         print(f"✕ {e}")
         return 1
 
 
-# 곡을 바꾸는 명령. 화면 서버의 일과 겹쳐 돌지 않게 차례를 잡는다(db.take_turn)
+# 곡을 바꾸는 명령. 화면 서버의 일과 겹쳐 돌지 않게 차례를 잡는다(turn.take_turn)
 _CHANGES_SONGS = ("add", "lyrics", "mp3", "run", "keep")
 
 
 def _changing(args: argparse.Namespace) -> int:
     if args.command == "add":
-        return _add(args.folder, args.write)
+        return _add(args.paths, args.write, over=args.over)
     if args.command == "mp3":
         return _mp3()
     if args.command == "run":
-        return _run()
+        return _run(args.paths)
     if args.command == "keep":
         return _keep(args.word)
     return _lyrics(args.limit)
@@ -335,7 +428,9 @@ def _changing(args: argparse.Namespace) -> int:
 
 def _reading(args: argparse.Namespace) -> int:
     if args.command == "add":
-        return _add(args.folder, args.write)
+        return _add(args.paths, args.write)
+    if args.command == "export":
+        return _export(args.folder, args.track_ids, args.overwrite)
     if args.command == "label":
         return _label(args.count)
     if args.command == "golden":
@@ -344,8 +439,6 @@ def _reading(args: argparse.Namespace) -> int:
         return _unverified()
     if args.command == "verify":
         return _verify(args.track_ids)
-    if args.command == "folders":
-        return _folders(args.paths)
     return _changes()
 
 

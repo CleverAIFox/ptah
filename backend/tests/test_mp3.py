@@ -9,7 +9,7 @@ from mutagen.id3 import APIC, COMM, ID3, POPM, TIT2, TPE1, TPE2, USLT
 from ptah import mp3 as m
 
 WORDS = "첫 줄\n\n둘째 줄"
-TAGS = m.Tags("가끔/A", "AC/DC", "가끔 - Single", WORDS, JPEG, "image/jpeg")
+TAGS = m.Tags("말랑/A", "AB/CD", "말랑 - Single", WORDS, JPEG, "image/jpeg")
 V1 = b"TAG" + b"old".ljust(125, b"\0")
 
 
@@ -51,9 +51,9 @@ def test_png_and_instrumental(raw, tmp_path):
 @pytest.mark.parametrize(
     ("change", "says"),
     [
-        (lambda t: t.setall("TIT2", [TIT2(encoding=1, text=["가끔 "])]), "제목 값"),
+        (lambda t: t.setall("TIT2", [TIT2(encoding=1, text=["말랑 "])]), "제목 값"),
         (
-            lambda t: t.setall("TPE1", [TPE1(encoding=1, text=["AC DC"])]),
+            lambda t: t.setall("TPE1", [TPE1(encoding=1, text=["AB CD"])]),
             "아티스트 값",
         ),
         (lambda t: t.delall("TALB"), "앨범 값"),
@@ -129,7 +129,7 @@ def test_failed_file_never_replaces_the_good_one(raw, done, monkeypatch):
 
 
 def test_names_and_bitrate(tmp_path):
-    assert m.file_name("AC/DC", 'What?  "A"') == "AC DC-What A.mp3"
+    assert m.file_name("AB/CD", 'What?  "A"') == "AB CD-What A.mp3"
     low = tmp_path / "low.mp3"
     low.write_bytes((b"\xff\xfb\x90\x00" + b"\x00" * 413) * 200)
     assert m.notes(low) == ["128kbps입니다"]

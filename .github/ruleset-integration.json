@@ -3,7 +3,12 @@
   "target": "branch",
   "enforcement": "active",
   "conditions": {
-    "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+    "ref_name": {
+      "include": [
+        "~DEFAULT_BRANCH"
+      ],
+      "exclude": []
+    }
   },
   "bypass_actors": [],
   "rules": [
@@ -11,7 +16,14 @@
       "type": "required_status_checks",
       "parameters": {
         "strict_required_status_checks_policy": false,
-        "required_status_checks": [{ "context": "integration" }]
+        "required_status_checks": [
+          {
+            "context": "integration"
+          },
+          {
+            "context": "worker"
+          }
+        ]
       }
     }
   ]
