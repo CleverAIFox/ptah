@@ -58,4 +58,7 @@ repos:
     rev: v2.6.12
     hooks:
       - id: biome-check
+        # 루트에서 돌면 Biome가 루트를 기본 설정으로 보고 frontend/biome.json(root: true)을 중첩 루트로 거부한다.
+        # CI(node.yml)처럼 frontend 안에서 돌린다(#128). 인자는 원래 훅의 것과 같다.
+        entry: bash -c 'cd "frontend" && exec biome check --write --files-ignore-unknown=true --no-errors-on-unmatched "${@#frontend/}"' --
         files: ^frontend/.*\.(jsx?|tsx?|c(js|ts)|m(js|ts)|jsonc?|css)$
