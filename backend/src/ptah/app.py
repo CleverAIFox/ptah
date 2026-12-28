@@ -153,11 +153,32 @@ def _problem_page(why: str) -> str:
     )
 
 
+def _keep_log() -> Path:
+    """오류의 원문을 남기는 곳. 화면에는 보내지 않는다. 최근 1MB씩 세 개를 둔다."""
+    import logging
+    import logging.handlers
+
+    folder = Path.home() / "Library" / "Logs" / "Ptah"
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / "ptah.log"
+    handler = logging.handlers.RotatingFileHandler(
+        file, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+    )
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    root = logging.getLogger("ptah")
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    return file
+
+
 def main(port: int = PORT) -> int:
     """앱을 켠다. 창을 닫으면 돌아온다."""
     import webview
 
     started = time.monotonic()
+    _keep_log()
     lock = _lock()
     if lock is None:
         _ask_front(port)
