@@ -12,7 +12,7 @@
 			"binding": "DB",
 			"database_name": "ptah",
 			// `wrangler d1 create ptah`가 준 번호. 로컬 시험에는 쓰이지 않는다
-			"database_id": "00000000-0000-0000-0000-000000000000",
+			"database_id": "38ee744a-cb1f-44ca-a398-e4102c8b450a",
 			"migrations_dir": "migrations"
 		}
 	],

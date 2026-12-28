@@ -13,6 +13,7 @@ import {
 	type Song,
 } from "@/api";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { Said } from "@/parts";
 import { Add } from "./AddSong";
 import { Library } from "./Songs";
 import { Working } from "./Working";
@@ -198,7 +199,10 @@ describe("진행 상황", () => {
 		expect(screen.getByText("3/8")).toBeTruthy();
 		expect(screen.getByText("노래 0003")).toBeTruthy();
 		expect(screen.getByText("가사 다듬는 중")).toBeTruthy();
-		expect(screen.getByRole("progressbar")).toBeTruthy();
+		// 화면 읽기 프로그램이 무슨 일의 막대인지 알게 한다
+		expect(
+			screen.getByRole("progressbar", { name: "가사 다듬기" }),
+		).toBeTruthy();
 		fireEvent.click(screen.getByRole("button", { name: "멈추기" }));
 		expect(stop).toHaveBeenCalledOnce();
 	});
@@ -211,7 +215,24 @@ describe("진행 상황", () => {
 				onClose={() => {}}
 			/>,
 		);
-		expect(screen.getByText("가사 다듬기를 다 했어요")).toBeTruthy();
+		expect(screen.getByText("가사를 다 다듬었어요")).toBeTruthy();
 		expect(screen.getByRole("button", { name: "닫기" })).toBeTruthy();
+	});
+});
+
+describe("서버가 보낸 말", () => {
+	it("백틱은 보이지 않고 그 부분을 고정폭으로 보인다", () => {
+		const { container } = render(
+			<Said text="mp3가 없어요. 파일 이름은 `가수-곡명.mp3`예요" />,
+		);
+		expect(container.textContent).toBe(
+			"mp3가 없어요. 파일 이름은 가수-곡명.mp3예요",
+		);
+		expect(container.querySelector("code")?.textContent).toBe("가수-곡명.mp3");
+	});
+
+	it("백틱 짝이 맞지 않으면 글을 그대로 둔다", () => {
+		const { container } = render(<Said text="a`b" />);
+		expect(container.textContent).toBe("a`b");
 	});
 });

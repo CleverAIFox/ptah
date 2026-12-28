@@ -57,7 +57,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { seconds } from "@/lyrics";
-import { Bar, useFail } from "@/parts";
+import { Bar, Said, useFail } from "@/parts";
 
 type How = "many" | "one";
 type Line = Omit<OneSong, "lyrics">;
@@ -291,7 +291,9 @@ export function Add({
 												className="size-4 shrink-0 text-muted-foreground"
 											/>
 											<span className="font-medium">{r.name}</span>
-											<span className="text-muted-foreground">{r.why}</span>
+											<span className="text-muted-foreground">
+												<Said text={r.why} />
+											</span>
 										</li>
 									))}
 								</ul>
@@ -485,7 +487,9 @@ function Row({
 									aria-hidden="true"
 									className="size-4 shrink-0"
 								/>
-								{p}
+								<span>
+									<Said text={p} />
+								</span>
 							</li>
 						))}
 					</ul>
@@ -763,7 +767,9 @@ function Fix({
 									aria-hidden="true"
 									className="size-4 shrink-0"
 								/>
-								{p}
+								<span>
+									<Said text={p} />
+								</span>
 							</li>
 						))}
 					</ul>

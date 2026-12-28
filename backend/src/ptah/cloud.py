@@ -24,8 +24,11 @@ log = logging.getLogger("ptah.cloud")
 
 # Worker 주소. `wrangler deploy`가 알려 준 주소를 적는다.
 # 비밀이 아니다(열쇠 없이는 401만 준다)
-URL = ""
+URL = "https://ptah.aimasterfox.workers.dev"
 KEY_NAME = "ptah-api-key"
+# Cloudflare는 파이썬 기본 이름(Python-urllib)으로 온 요청을 1010으로 막는다.
+# 앱의 이름을 밝힌다
+USER_AGENT = "Ptah/1"
 SQL_WAIT = 30  # 초
 FILE_WAIT = 600
 _CHUNK = 1 << 20
@@ -143,6 +146,7 @@ class Store:
             self.url + path, data=body, method=method
         )
         request.add_header("Authorization", f"Bearer {self._key}")
+        request.add_header("User-Agent", USER_AGENT)
         for name, value in (headers or {}).items():
             request.add_header(name, value)
         try:

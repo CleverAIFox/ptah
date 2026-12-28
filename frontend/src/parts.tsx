@@ -89,3 +89,26 @@ export function useFail() {
 export function said(e: unknown): string {
 	return e instanceof Error ? e.message : String(e);
 }
+
+/**
+ * 서버가 보낸 말. 서버는 파일 이름 모양을 `가수-곡명.mp3`처럼 백틱으로 감싸 보낸다.
+ * 화면에는 백틱을 보이지 않고 그 부분을 고정폭 글꼴로 보인다.
+ */
+export function Said({ text }: { text: string }) {
+	const parts = text.split("`");
+	if (parts.length % 2 === 0) return <>{text}</>; // 짝이 맞지 않으면 그대로
+	return (
+		<>
+			{parts.map((part, i) =>
+				i % 2 ? (
+					// biome-ignore lint/suspicious/noArrayIndexKey: 한 문장을 나눈 조각이라 자리가 곧 이름이다
+					<code key={i} className="font-mono text-[0.92em]">
+						{part}
+					</code>
+				) : (
+					part
+				),
+			)}
+		</>
+	);
+}

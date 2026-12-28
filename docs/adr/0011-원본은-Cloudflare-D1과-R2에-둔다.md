@@ -92,7 +92,7 @@ D1은 표가 스스로 막고, D1에 없는 함수가 필요한 것만 Worker가
 - D1(Workers Free): DB 하나 500 MB, 계정 5 GB, 한 칸 2 MB, 쿼리당 매개변수 100개, SQL 한 문장 100 KB, 하루 읽기 500만 줄, 쓰기 10만 줄. Time Travel 최근 7일. 무료 한도를 넘으면 청구되지 않고 오류가 난다. https://developers.cloudflare.com/d1/platform/limits/ , https://developers.cloudflare.com/d1/platform/pricing/ , https://developers.cloudflare.com/d1/reference/time-travel/ , https://developers.cloudflare.com/d1/worker-api/d1-database/
 - Workers Free: 요청당 CPU 10 ms, 하루 10만 요청, 요청 본문 100 MB, 메모리 128 MB, 요청당 하위 요청 50개. https://developers.cloudflare.com/workers/platform/limits/
 - R2 결제: R2 시작 쪽은 "Complete the checkout flow to add an R2 subscription"이라 적고, 청구 정책은 사용량 요금을 등록한 결제 수단에 매달 청구한다고 적는다. https://developers.cloudflare.com/r2/get-started/ , https://developers.cloudflare.com/billing/understand/billing-policy/
-- 확인 필요: 실제 D1에서 CHECK의 GLOB, STRICT 표, 트리거가 그대로 도는지(문서에 명시가 없다). 옮기기 전에 실제 D1에서 확인한다.
+- 실제 D1에서 확인함(2026-12-28): 시험용 DB에 같은 마이그레이션을 올리고 28가지를 넣어 보았다. CHECK의 GLOB(제어 문자, 숨은 공백, 한글 자모 분리, 가사 규칙), STRICT 표의 종류 검사, 유일 색인, 외래 키, 번호와 도장 트리거가 모두 기대한 까닭으로 막거나 통과시켰다.
 - 근거 노트: 노트 없음. Cloudflare 공식 문서가 vault 「자료 고르기」 기준에 맞는지 vault 이슈로 묻는다.
 
 ## 면접 한 문장
