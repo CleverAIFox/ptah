@@ -10,7 +10,7 @@ import pytest
 from ptah import library
 from ptah.library import Change, EditRow, Library, Mp3, NewSong, Refused
 
-from .conftest import APP, DSN, OWNER, PASSWORD
+from .conftest import OWNER
 
 JPEG = b"\xff\xd8\xff\xe0" + b"jpeg" * 8
 PNG = b"\x89PNG\r\n\x1a\n" + b"png!" * 8
@@ -43,11 +43,8 @@ def song(title: str = "곡", artist: str = "가수", **over: object) -> NewSong:
 
 
 @pytest.fixture
-def lib(ora: oracledb.Connection) -> Library:
-    def connect() -> oracledb.Connection:
-        return oracledb.connect(user=APP, password=PASSWORD, dsn=DSN)
-
-    return Library(connect, schema=OWNER)
+def lib(ora: oracledb.Connection, app_pool: oracledb.ConnectionPool) -> Library:
+    return Library(app_pool.acquire, schema=OWNER)
 
 
 def add(lib: Library, *songs: NewSong) -> list[int]:

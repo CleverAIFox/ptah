@@ -464,9 +464,8 @@ class Library:
                 "UPDATE track SET deleted_at = SYS_EXTRACT_UTC(SYSTIMESTAMP)"
                 " WHERE track_id = :1 AND deleted_at IS NULL",
                 [[i] for i in ids],
-                arraydmlrowcounts=True,
             )
-            if any(n != 1 for n in cur.getarraydmlrowcounts()):
+            if cur.rowcount != len(ids):  # 문장 전체에서 바뀐 줄 수
                 raise Refused("없거나 이미 지운 곡이 있어요")
             return change_set
 
@@ -593,16 +592,19 @@ class Library:
         """
         wanted = sorted(set(track_ids))
         with self._tx() as cur:
-            cur.executemany(
-                """UPDATE track SET verified_at = SYS_EXTRACT_UTC(SYSTIMESTAMP)
-                WHERE track_id = :1 AND deleted_at IS NULL""",
-                [[i] for i in wanted],
-                arraydmlrowcounts=True,
+            cur.execute(
+                "SELECT track_id FROM track WHERE deleted_at IS NULL"
+                " AND track_id IN (SELECT COLUMN_VALUE FROM TABLE(:ids))",
+                ids=cur.connection.gettype("SYS.ODCINUMBERLIST").newobject(wanted),
             )
-            counts = cur.getarraydmlrowcounts()
-            missing = [i for i, n in zip(wanted, counts, strict=True) if n != 1]
-            if missing:
-                cur.connection.rollback()
+            found = {int(r[0]) for r in cur.fetchall()}
+            missing = [i for i in wanted if i not in found]
+            if not missing:
+                cur.executemany(
+                    "UPDATE track SET verified_at = SYS_EXTRACT_UTC(SYSTIMESTAMP)"
+                    " WHERE track_id = :1",
+                    [[i] for i in wanted],
+                )
             return missing
 
     # ── 가사 교정
@@ -826,9 +828,10 @@ def _change_set(cur: oracledb.Cursor, kind: str, ids: Sequence[int]) -> int:
         SELECT :1, track_id, {_CHANGE_COLUMNS} FROM track
         WHERE track_id = :2 AND deleted_at IS NULL""",
         [[change_set, i] for i in ids],
-        arraydmlrowcounts=True,
     )
-    if any(n != 1 for n in cur.getarraydmlrowcounts()):
+    if cur.rowcount != len(
+        ids
+    ):  # 줄마다 수(arraydmlrowcounts)는 문장 캐시와 맞지 않는다
         raise Refused("없거나 이미 지운 곡이 있어요")
     return change_set
 

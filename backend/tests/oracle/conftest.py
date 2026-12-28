@@ -90,3 +90,14 @@ def ora(oracle_owner: oracledb.Connection) -> Iterator[oracledb.Connection]:
     yield app
     app.rollback()
     app.close()
+
+
+@pytest.fixture(scope="session")
+def app_pool(oracle_owner: oracledb.Connection) -> Iterator[oracledb.ConnectionPool]:
+    """앱 사용자의 연결 풀. 앱처럼 연결을 다시 쓴다.
+
+    매번 새로 붙으면 CI의 컨테이너 리스너가 거부한다(ORA-12516).
+    """
+    pool = oracledb.create_pool(user=APP, password=PASSWORD, dsn=DSN, min=0, max=4)
+    yield pool
+    pool.close(force=True)
