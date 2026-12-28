@@ -1,0 +1,149 @@
+# Ptah 데이터 모델
+
+원본은 오라클 하나다(ADR-0013). 곡 정보, 가사, 앨범아트, 플레이리스트는 Autonomous AI Database에, 완성 mp3는 Object Storage에 있다. 이 문서가 표의 원본이다. 표를 바꾸려면 먼저 이 문서를 고치고 사용자 승인을 받은 뒤 마이그레이션(`db/migrations/`)을 쓴다. 순서는 개념 → 논리 → 물리 → 사용자 승인 → 마이그레이션 → 코드다.
+
+양식은 aind 데이터 모델링 가이드(CleverAIFox/aind#173, 만드는 중)를 기다리지 않고 그 이슈의 양식대로 먼저 썼다.
+
+## 1. 개념
+
+관계 문장:
+
+- 앨범 하나에 곡이 여럿 있다. 곡 하나는 앨범 하나에 든다. 앨범아트는 앨범의 것이다.
+- 플레이리스트와 곡은 다대다다. 한 플레이리스트 안에서 곡마다 순서가 있다.
+- 배치 하나로 곡이 여럿 들어온다. 곡 하나는 배치 하나로 들어왔다.
+- 수정 한 번(변경 묶음)에 곡이 여럿 바뀔 수 있다. 되돌리려고 곡마다 바뀌기 전 값을 남긴다.
+- 곡 하나에 가사를 고친 곳이 여럿 있다.
+- 고치지 말 말은 어느 곡에도 딸리지 않는다.
+
+```mermaid
+erDiagram
+  ALBUM ||--o{ TRACK : "담는다"
+  BATCH ||--o{ TRACK : "들여왔다"
+  PLAYLIST ||--o{ PLAYLIST_TRACK : "순서대로 담는다"
+  TRACK ||--o{ PLAYLIST_TRACK : "담긴다"
+  TRACK ||--o{ LYRICS_EDIT : "고친 곳"
+  CHANGE_SET ||--|{ TRACK_CHANGE : "바뀐 곡"
+  TRACK ||--o{ TRACK_CHANGE : "바뀌기 전 값"
+  ALBUM ||--o{ TRACK_CHANGE : "바뀌기 전 앨범"
+  LYRICS_KEEP
+```
+
+가수는 표로 나누지 않는다. 출처 표기를 그대로 둔다("성시경, 아이유"는 한 글자열이다). 목록을 컬럼 하나에 넣지 않고 JSON 컬럼을 쓰지 않는다.
+
+## 2. 논리
+
+표마다 네 물음에 답한다: 한 행은 무엇인가, 무엇으로 구별하나, 이 값은 키에 딸린 값인가, 같은 값이 다른 곳에도 있으면 원본은 어디인가.
+
+| 표 | 한 행은 | 구별 | 키에 딸린 값 | 같은 값이 다른 곳에 있으면 |
+| --- | --- | --- | --- | --- |
+| `album` | 앨범 하나(이름과 그림의 짝) | `album_id`. 자연 키는 (`title`, `art_sha256`) | 이름, 그림, 그림 형식, 그림 지문 | 그림은 mp3의 APIC와 백업에도 있다. 원본은 여기 |
+| `batch` | 곡을 추가한 한 묶음 | `batch_id` | 시작, 끝 | 작업 폴더(`~/Library/Caches/Ptah/work/<배치>/`)는 끝나면 지운다 |
+| `track` | 곡 하나 | `track_id`. 자연 키는 지우지 않은 곡의 (가수, 곡명), 대소문자 무시 | 표기 넷, 출처, 가사, 도장, 완성 mp3의 위치와 지문 | mp3의 태그는 이 표로 만든 결과물이다. 원본은 여기 |
+| `playlist` | 플레이리스트 하나 | `playlist_id`. 자연 키는 `name` | 이름 | 없음 |
+| `playlist_track` | 어느 플레이리스트의 어느 곡이 몇 번째인지 | (`playlist_id`, `track_id`) | `position` | 없음 |
+| `lyrics_edit` | 가사를 고친 곳 하나 | `edit_id` | 줄 번호, 바꾸기 전과 뒤, 적용 여부, 판정 | 없음 |
+| `lyrics_keep` | 고치지 말 말 하나 | `word` | 없음 | 없음 |
+| `change_set` | 한 번의 수정이나 삭제 | `change_set_id` | 종류, 때, 되돌린 때 | 없음 |
+| `track_change` | 그 수정에서 한 곡의 바뀌기 전 값 | (`change_set_id`, `track_id`) | 바뀌기 전 표기, 앨범, 가사, 도장, mp3 | 지금 값은 `track`. 이것은 되돌리기용 옛 값이다 |
+| `schema_migration` | 적용한 마이그레이션 하나 | `version` | 파일 지문, 적용한 때 | 파일은 저장소 `db/migrations/` |
+
+- `file` 표는 없앤다(ADR-0011의 D1에는 있었다). 앨범아트는 `album`에, mp3의 위치와 지문은 `track`에 딸린다.
+- 앨범아트나 앨범명을 바꾸면 앨범 행을 고치지 않는다. 맞는 앨범 행을 찾거나 새로 만들고 곡의 `album_id`를 바꾼다. 그래야 `track_change`의 옛 `album_id`로 되돌릴 수 있다.
+- 가리키는 곡도 `track_change`도 없는 앨범은 지운다. `track_change`가 7일 남으므로 실제로는 7일 뒤다.
+- 삭제는 `deleted_at`을 적는다. 7일 뒤 행과 mp3를 함께 완전히 지운다. 그때까지 플레이리스트의 행은 두지만 화면에는 보이지 않는다.
+- 되돌리기는 7일 안의 `change_set`에만 된다. 7일이 지난 `change_set`과 `track_change`는 지운다. 어느 곡도, 어느 `track_change`도 가리키지 않는 mp3 객체는 지운다.
+
+### 원본과 파생물
+
+| 값 | 원본 | 파생물(원본에서 다시 만든다) |
+| --- | --- | --- |
+| 표기 넷, 출처, 가사, 도장 | `track` | mp3 태그(TIT2, TPE1, TALB, USLT, TSO*), 백업의 `track.jsonl` |
+| 앨범아트 | `album.art` | mp3의 APIC, 화면의 메모리 속 그림, 백업 파일 |
+| 완성 mp3 | Object Storage의 객체(`track.mp3_key`) | 백업 파일. 소리 부분은 처음 넣은 mp3와 같아야 한다(`sound_sha256`) |
+| 대소문자 무시 열쇠 | `title`, `artist` | `title_key`, `artist_key`(파이썬 `str.lower`) |
+| 표 전체 | 오라클 | 허깅페이스 백업(manifest, 표마다 JSON Lines) |
+
+소리 데이터는 DB에 넣지 않는다. 완성 mp3는 DB로 만든 결과물이고, 재생과 다운로드는 그 파일을 그대로 쓴다.
+
+## 3. 물리(오라클 26ai)
+
+시험: `db/tests/`가 오라클 공식 무료 컨테이너(`container-registry.oracle.com/database/free`, 가벼운 판)에서 막는 것마다 하나씩 돈다. 아래 「확인함」은 2026-12-28에 그 컨테이너(23.26.4, AL32UTF8)에서 본 것이다.
+
+### 타입
+
+| 표 | 컬럼 | 타입 | 널 | 제약 |
+| --- | --- | --- | --- | --- |
+| `album` | `album_id` | `NUMBER(10)` | 아님 | PK. 빈 번호부터 |
+| | `title` | `VARCHAR2(1000 CHAR)` | 아님 | 이름 규칙 |
+| | `art` | `BLOB` | 아님 | 길이 > 0 |
+| | `art_mime` | `VARCHAR2(20)` | 아님 | `image/jpeg`, `image/png` |
+| | `art_sha256` | `CHAR(64)` | 아님 | 소문자 16진수 64자. (`title`, `art_sha256`) 유일 |
+| `batch` | `batch_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |
+| | `started_at` | `TIMESTAMP(6)` | 아님 | UTC |
+| | `finished_at` | `TIMESTAMP(6)` | 널 | 7단계까지 끝난 때. `>= started_at` |
+| `track` | `track_id` | `NUMBER(10)` | 아님 | PK. 빈 번호부터 |
+| | `album_id` | `NUMBER(10)` | 아님 | FK `album`, 인덱스 |
+| | `batch_id` | `NUMBER(10)` | 아님 | FK `batch`, 인덱스 |
+| | `title`, `artist` | `VARCHAR2(1000 CHAR)` | 아님 | 이름 규칙 |
+| | `title_key`, `artist_key` | `VARCHAR2(1000 CHAR)` | 아님 | `= LOWER(값)`, 비지 않음 |
+| | `duration_ms` | `NUMBER(10)` | 아님 | 30,000~1,800,000 |
+| | `source` | `VARCHAR2(10)` | 아님 | `애플`, `벅스` |
+| | `lyrics_raw` | `CLOB` | 널 | 붙여 넣은 원본. 널이면 연주곡 |
+| | `lyrics` | `CLOB` | 널 | mp3에 들어갈 가사. 널이면 연주곡. 가사 규칙 |
+| | `lyrics_made` | `VARCHAR2(400)` | 널 | 무엇으로 다듬었나 |
+| | `verified_at` | `TIMESTAMP(6)` | 널 | 확인 도장(UTC) |
+| | `mp3_key` | `CHAR(64)` | 아님 | 완성 mp3 객체 이름(내용의 sha256), 인덱스 |
+| | `mp3_bytes` | `NUMBER(12)` | 아님 | > 0. 용량 셈에 쓴다 |
+| | `mp3_ms` | `NUMBER(10)` | 아님 | `abs(duration_ms - mp3_ms) < 1000` |
+| | `mp3_tags` | `CHAR(64)` | 아님 | 완성본에 쓴 태그 값의 지문 |
+| | `sound_sha256` | `CHAR(64)` | 아님 | 소리 부분(태그 뺀) 지문 |
+| | `created_at`, `updated_at` | `TIMESTAMP(6)` | 아님 | UTC. `updated_at`은 트리거 |
+| | `deleted_at` | `TIMESTAMP(6)` | 널 | 지운 때. 7일 뒤 완전히 지운다 |
+| `playlist` | `playlist_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |
+| | `name` | `VARCHAR2(200 CHAR)` | 아님 | 이름 규칙, 유일 |
+| | `created_at` | `TIMESTAMP(6)` | 아님 | UTC |
+| `playlist_track` | `playlist_id`, `track_id` | `NUMBER(10)` | 아님 | PK(둘), 둘 다 FK(곡 쪽 인덱스) |
+| | `position` | `NUMBER(10)` | 아님 | >= 1. (`playlist_id`, `position`) 유일, 커밋 때 검사(DEFERRABLE) |
+| `lyrics_edit` | 지금과 같음 | | | `track_id` FK(ON DELETE CASCADE), 인덱스 |
+| `lyrics_keep` | `word` | `VARCHAR2(200 CHAR)` | 아님 | PK, 이름 규칙 |
+| `change_set` | `change_set_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |
+| | `kind` | `VARCHAR2(10)` | 아님 | `수정`, `삭제` |
+| | `changed_at`, `undone_at` | `TIMESTAMP(6)` | 앞은 아님 | `undone_at >= changed_at` |
+| `track_change` | `change_set_id`, `track_id` | `NUMBER(10)` | 아님 | PK(둘), 둘 다 FK(ON DELETE CASCADE), 곡 쪽 인덱스 |
+| | `title`, `artist`, `album_id`, `duration_ms`, `source`, `lyrics`, `verified_at` | `track`과 같음 | `track`과 같음 | 바뀌기 전 값. `album_id`는 FK |
+| | `mp3_key`, `mp3_bytes`, `mp3_tags` | `track`과 같음 | 아님 | 바뀌기 전 완성 mp3. 되돌리면 이 파일로 돌아간다 |
+
+### 오라클에서 틀리기 쉬운 것
+
+- **빈 글자열은 NULL이다.** 오라클은 길이 0인 글자를 널로 다룬다(SQL Language Reference, Nulls). 그래서 연주곡의 가사는 빈 글이 아니라 널이다. 규칙: `lyrics`가 널이면 `lyrics_raw`가 널이거나 공백·탭·줄바꿈만 있다. `lyrics`가 널이 아니면 길이가 0보다 크다. 확인함.
+- **SQLite 문법이 없다.** `GLOB` 대신 `REGEXP_LIKE`와 `UNISTR`, `strftime` 대신 `SYS_EXTRACT_UTC(SYSTIMESTAMP)`, `STRICT` 대신 컬럼 타입을 쓴다. 이름 규칙(빈 값, 앞뒤 공백, 제어 문자, 숨은 공백 U+00A0·U+200B~200F·U+2028·U+2029·U+FEFF, 한글 자모 U+1100~11FF)과 가사 규칙(줄 끝 공백, 탭, CR, 두 칸 공백, 빈 줄 셋, 앞뒤 줄바꿈)은 D1의 시험 사례를 그대로 돌려 같은 까닭으로 막히는지 본다.
+- **NFC는 DB가 본다.** 이름 칸은 CHECK `값 = COMPOSE(값)`. 확인함: 오라클 `COMPOSE`는 할당된 코드 포인트 159,865개 모두에서 파이썬 NFC와 같았다. CLOB에는 `COMPOSE` 비교를 CHECK에 쓸 수 없어(ORA-22848) 트리거로 막는다. 확인함.
+- **CLOB과 CHECK.** `INSTR`, `REGEXP_LIKE`, `LENGTH`는 CLOB에도 CHECK에서 된다. `DBMS_LOB` 함수는 CHECK에 못 쓴다(ORA-00904). 확인함.
+- **대소문자 무시.** 열쇠는 앱이 파이썬 `str.lower`로 만든다. DB는 열쇠에 대문자가 없는지(`= LOWER(값)`)만 본다. 확인함: 파이썬이 만든 소문자를 오라클 `LOWER`가 다시 바꾸는 글자는 없다(맞는 열쇠를 막지 않는다). 다만 파이썬은 바꾸고 오라클은 그대로 두는 글자가 1,102개 있어, DB가 이름에서 열쇠를 다시 만들 수는 없다. 그래서 열쇠는 앱의 몫으로 적고 시험한다.
+- **유일은 지우지 않은 곡에만.** 함수 기반 유일 인덱스 `(CASE WHEN deleted_at IS NULL THEN artist_key END, CASE WHEN deleted_at IS NULL THEN title_key END)`. 모두 널인 행은 인덱스에 들어가지 않는다. 확인함.
+- **빈 번호부터.** D1의 행 트리거(같은 표를 읽음)를 옮기면 여러 행을 넣을 때 ORA-04091(mutating table)이 난다. 확인함. 그래서 compound 트리거의 문 단위 끝(AFTER STATEMENT)에서 넣은 번호마다 "그보다 작은 번호가 모두 있다"를 본다. 배열 DML은 원소마다 문 단위 부분을 다시 돌 수 있어, 앞에서 번호를 미리 셈하는 방식은 CLOB 값과 함께 깨졌다(확인함). 동시에 같은 번호를 넣으면 하나는 기본 키(ORA-00001)로 막히고, 앱이 다시 받는다. 확인함. 번호는 나중에 바꾸지 않는다(트리거).
+- **순서 바꾸기.** (`playlist_id`, `position`)의 유일은 `DEFERRABLE INITIALLY DEFERRED`라 맞바꿀 때 중간에 겹쳐도 되고, 커밋 때 겹치면 막는다. 확인함.
+- **예약어.** `RAW`는 예약어라 컬럼 이름으로 못 쓴다(ORA-03050). 확인함.
+- **글자 길이.** 컨테이너는 `MAX_STRING_SIZE = STANDARD`(VARCHAR2 4,000바이트)였다. `VARCHAR2(1000 CHAR)`는 AL32UTF8에서 4,000바이트 안이다. Autonomous DB의 값은 확인 필요(만든 뒤 읽는다). 가사는 4,000바이트를 넘을 수 있어 CLOB이다.
+- **외래 키에 인덱스.** 모든 FK 컬럼에 인덱스를 둔다.
+- **목록은 CLOB·BLOB을 읽지 않는다.** 목록 조회는 표기, 길이, 번호, 지문만 고른다. 가사와 그림은 곡 하나나 앨범 하나를 열 때 따로 받는다.
+
+### 도장과 때
+
+- 표기(곡명, 가수, 앨범, 길이, 출처)가 바뀌면 `verified_at`을 비운다. 어느 길로 고쳐도 빠지지 않게 행 트리거(BEFORE UPDATE)가 한다.
+- `updated_at`은 행 트리거가 적는다. 때는 모두 UTC다.
+
+### 계정과 마이그레이션
+
+- 마이그레이션은 `db/migrations/NNNN_이름.sql`이다. 적용한 것은 `schema_migration`(번호, 파일 sha256, 적용한 때)에 남긴다. 적용한 파일이 바뀌면 멈춘다.
+- 표 주인 `PTAH_OWNER`만 DDL을 한다. 앱 `PTAH_APP`은 필요한 표의 읽기·쓰기(SELECT, INSERT, UPDATE, DELETE)와 시퀀스 사용만 갖는다. `schema_migration`은 읽기만 한다. ADMIN은 두 계정을 만들 때 처음 한 번만 쓴다.
+
+## 4. 백업의 모양(허깅페이스)
+
+DB 제품과 상관없는 형식이다.
+
+- `tables/<때>/<표>.jsonl`: 표마다 한 줄에 한 행. 때는 ISO 8601(UTC), BLOB은 넣지 않는다(앨범아트는 파일로).
+- `files/<sha256>`: 앨범아트와 완성 mp3. 이름은 내용의 sha256이다. 곡명을 쓰지 않는다. 내용이 같으면 한 번만 올린다.
+- `manifests/<때>.json`: 그때의 표 파일과 지문, 가리키는 파일 목록과 지문. 맨 마지막에 올린다. 최근 30개를 둔다.
+- 어느 manifest도 가리키지 않는 파일만 지운다.
+- 복원(`just ptah restore`)은 빈 DB에만 된다. 곡이 있는 DB는 거부한다.
