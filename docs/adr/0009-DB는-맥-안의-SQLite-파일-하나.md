@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded by ADR-0011
 date: 2026-12-28
 decision-makers: CleverAIFox
 ---
