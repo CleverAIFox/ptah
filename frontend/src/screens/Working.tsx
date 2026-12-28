@@ -19,6 +19,16 @@ const NAMES: Record<Job["command"], string> = {
 	words: "답한 말 반영하기",
 };
 
+/** 다 끝났을 때의 말. 시안처럼 한 줄에 드는 짧은 문장이다. */
+const DONE: Record<Job["command"], string> = {
+	ingest: "노래를 다 넣었어요",
+	lyrics: "가사를 다 다듬었어요",
+	finish: "mp3를 다 만들었어요",
+	run: "가사와 mp3를 다 만들었어요",
+	export: "다 꺼냈어요",
+	words: "답한 말을 다 반영했어요",
+};
+
 /**
  * 왼쪽 아래 진행 상황. 가사 다듬기, 올리기, 꺼내기 모두 같은 자리와 모양이다.
  * 막대, 지금 곡, `3/8`, 멈추기. 끝나면 결과를 글로 보이고 닫기 단추를 둔다.
@@ -42,7 +52,7 @@ export function Working({
 		: job.over
 			? "용량이 차서 멈췄어요"
 			: job.code === 0
-				? `${name}를 다 했어요`
+				? DONE[job.command]
 				: "다 하지 못했어요";
 	const value = job.total
 		? (Math.min(job.done, job.total) / job.total) * 100

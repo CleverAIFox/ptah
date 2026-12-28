@@ -109,7 +109,7 @@ export function Side({
 										<span>확인 필요</span>
 									</SidebarMenuButton>
 									{review > 0 && (
-										<SidebarMenuBadge className="font-semibold text-warn tabular-nums">
+										<SidebarMenuBadge className="font-semibold text-warn tabular-nums peer-hover/menu-button:text-warn peer-data-active/menu-button:text-warn">
 											{review}
 										</SidebarMenuBadge>
 									)}

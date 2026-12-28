@@ -296,7 +296,8 @@ function Grid({
 				<li
 					key={s.id}
 					data-cell="cover"
-					className="[contain-intrinsic-size:auto_210px] [content-visibility:auto]"
+					// content-visibility는 칸 밖의 그림을 자른다. 고른 표지의 테두리가 칸 안에 들도록 안쪽 여백을 둔다
+					className="-m-1 p-1 [contain-intrinsic-size:auto_210px] [content-visibility:auto]"
 				>
 					<button
 						type="button"
@@ -406,7 +407,20 @@ function Panel({
 			aria-label="고른 노래"
 			className="relative w-80 shrink-0 overflow-y-auto border-l bg-background max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-20 max-lg:shadow-2xl"
 		>
-			<div className="px-5 pt-4 pb-4">
+			<div className="relative isolate px-5 pt-4 pb-4">
+				{song.art && (
+					// 시안처럼 패널 위쪽을 앨범아트 색으로 옅게 물들인다. 뜻은 없고 꾸밈이다
+					<div
+						aria-hidden="true"
+						className="absolute inset-x-0 top-0 -z-10 h-96 overflow-hidden opacity-30 [mask-image:linear-gradient(black,transparent)]"
+					>
+						<img
+							src={song.art}
+							alt=""
+							className="absolute -inset-10 size-[calc(100%+5rem)] object-cover blur-3xl"
+						/>
+					</div>
+				)}
 				<div className="mb-4 flex justify-end gap-1">
 					<Button
 						variant="ghost"

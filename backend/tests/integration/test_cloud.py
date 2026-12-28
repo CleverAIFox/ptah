@@ -123,3 +123,32 @@ def test_no_url_yet(monkeypatch) -> None:
     monkeypatch.setattr(cloud, "URL", "")
     with pytest.raises(cloud.CloudProblem, match="주소"):
         Store("", "x" * 40).rows("status")
+
+
+def test_says_it_is_ptah() -> None:
+    """Cloudflare는 파이썬 기본 이름(Python-urllib)의 요청을 1010으로 막는다.
+    실제 Worker에서만 드러나고 로컬 wrangler는 막지 않으므로 보내는 머리를 직접 본다.
+    """
+    seen: dict[str, str] = {}
+
+    class Look(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen["agent"] = self.headers.get("User-Agent", "")
+            body = b'{"bytes": 0, "files": 0, "warn": 1, "block": 2}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), Look)
+    threading.Thread(target=server.handle_request, daemon=True).start()
+    try:
+        Store(f"http://127.0.0.1:{server.server_port}", "x" * 40).usage()
+    finally:
+        server.server_close()
+    assert seen["agent"].startswith("Ptah/")
+    assert "python" not in seen["agent"].lower()
