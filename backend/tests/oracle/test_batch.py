@@ -152,7 +152,7 @@ def test_backup_failure_keeps_originals_and_resumes(
     assert e.value.step == 5
     assert len(lib.songs()) == 3 and inputs(folder) == before
     (work,) = batch.pending(root)
-    with pytest.raises(batch.BatchProblem, match="이어 해야"):
+    with pytest.raises(batch.BatchProblem, match="계속해야"):
         batch.abandon(work, tools(lib, tmp_path))
     bucket.put = real  # type: ignore[method-assign]
     state = batch.resume(work, batch.load(work), tools(lib, tmp_path, bucket=bucket))

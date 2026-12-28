@@ -1,0 +1,237 @@
+// @vitest-environment jsdom
+// 화면 시험. 서버는 가짜(fetch)이고 지어낸 곡만 쓴다.
+import {
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+	within,
+} from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import type { Plan, Song, Status } from "./api";
+
+const song = (
+	id: number,
+	title: string,
+	artist: string,
+	album = "앨범",
+): Song => ({
+	id,
+	title,
+	artist,
+	album,
+	albumId: id,
+	seconds: 200,
+	art: `/api/art/${id}?v=x`,
+	verified: true,
+});
+const SONGS = [
+	song(1, "가을 편지", "갑가수"),
+	song(2, "까치", "을가수"),
+	song(3, "The Road", "병가수"),
+	song(4, "1999", "갑가수"),
+];
+const READY: Status = {
+	state: "ready",
+	text: "",
+	done: 0,
+	songs: 4,
+	albums: 4,
+	artists: 3,
+	seconds: 800,
+	review: 0,
+	usage: { bytes: 1, files: 4, warn: 19e9, block: 19.9e9 },
+	db: { bytes: 1, warn: 18e9 },
+	backup: { pending: false, last: null, warn: null },
+	undo: null,
+	pending: [],
+};
+const EMPTY_PLAN: Plan = { version: 1, songs: [], files: [], refused: [] };
+
+let status: Status;
+let calls: { path: string; body: unknown }[];
+let plan: Plan;
+
+function serve() {
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async (path: string, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+			calls.push({ path, body });
+			const json = (v: unknown, s = 200) =>
+				new Response(JSON.stringify(v), { status: s });
+			if (path === "/api/status") return json(status);
+			if (path === "/api/songs") return json(SONGS);
+			if (path === "/api/playlists")
+				return json([{ id: 9, name: "출근길", tracks: [2] }]);
+			if (path === "/api/jobs/current") return json(null);
+			if (path === "/api/app") return json({ app: false });
+			if (path.startsWith("/api/songs/"))
+				return json({
+					...SONGS[0],
+					lyrics: "첫 줄",
+					source: "애플",
+					edits: [],
+				});
+			if (path === "/api/delete") return json({ undo: 1 });
+			if (path.startsWith("/api/ingest")) return json(plan);
+			return json({});
+		}),
+	);
+}
+
+beforeEach(() => {
+	status = READY;
+	calls = [];
+	plan = EMPTY_PLAN;
+	serve();
+});
+
+describe("보관함이 열리기 전", () => {
+	it("연결 안 됨은 빈 보관함처럼 보이지 않는다", async () => {
+		status = { state: "offline", text: "인터넷에 연결되지 않았어요", done: 0 };
+		render(<App />);
+		expect(await screen.findByText("인터넷에 연결되지 않았어요")).toBeTruthy();
+		expect(
+			screen.getByText("곡은 그대로 있어요. 연결되면 다시 보여요."),
+		).toBeTruthy();
+		expect(screen.queryByText("보관함이 비어 있어요")).toBeNull();
+		fireEvent.click(screen.getByText("다시 연결"));
+		await waitFor(() =>
+			expect(calls.some((c) => c.path === "/api/reopen")).toBe(true),
+		);
+	});
+	it("깨우는 중에는 진행을 보인다", async () => {
+		status = { state: "waking", text: "보관함을 깨우는 중이에요", done: 0.4 };
+		render(<App />);
+		expect(await screen.findByText("보관함을 깨우는 중이에요")).toBeTruthy();
+		expect(screen.getByRole("progressbar")).toBeTruthy();
+	});
+});
+
+describe("보관함", () => {
+	it("ㄱ~ㅎ, A~Z, # 차례로 묶고 오른쪽에 색인을 둔다", async () => {
+		render(<App />);
+		await screen.findByText("가을 편지");
+		const nav = screen.getByRole("navigation", { name: "글자로 이동" });
+		expect(
+			within(nav)
+				.getAllByRole("button")
+				.map((b) => b.textContent),
+		).toEqual(["ㄱ", "T", "#"]);
+		const rows = screen.getAllByRole("rowgroup").slice(1);
+		expect(rows.map((r) => r.getAttribute("data-head"))).toEqual([
+			"ㄱ",
+			"T",
+			"#",
+		]);
+	});
+	it("⌘로 여러 곡을 고르고, 삭제는 한 번만 묻는다", async () => {
+		render(<App />);
+		fireEvent.click(await screen.findByText("가을 편지"));
+		fireEvent.click(screen.getByText("까치"), { metaKey: true });
+		expect(await screen.findByText("2곡 선택")).toBeTruthy();
+		const side = screen.getByRole("complementary", { name: "고른 노래들" });
+		fireEvent.click(within(side).getByText("삭제"));
+		expect(await screen.findByText("2곡을 삭제할까요?")).toBeTruthy();
+		fireEvent.click(within(screen.getByRole("dialog")).getByText("삭제"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/delete")?.body).toEqual({
+				ids: [1, 2],
+			}),
+		);
+		expect(await screen.findByText("2곡을 삭제했어요")).toBeTruthy();
+		expect(screen.getByText("되돌리기")).toBeTruthy();
+	});
+	it("검색은 곡명, 가수, 앨범을 빈칸 없이 찾는다", async () => {
+		render(<App />);
+		await screen.findByText("가을 편지");
+		fireEvent.change(screen.getByLabelText("곡명, 가수, 앨범 검색"), {
+			target: { value: "을가" },
+		});
+		expect(screen.queryByText("가을 편지")).toBeNull();
+		expect(screen.getByText("까치")).toBeTruthy();
+	});
+	it("용량이 경고선을 넘으면 알린다", async () => {
+		status = {
+			...READY,
+			usage: { bytes: 19.2e9, files: 1, warn: 19e9, block: 19.9e9 },
+		};
+		render(<App />);
+		expect(await screen.findByText(/mp3가 19.2GB예요/)).toBeTruthy();
+	});
+});
+
+describe("노래 추가", () => {
+	it("네 칸이 있고, 없는 파일을 알린다", async () => {
+		plan = {
+			version: 2,
+			songs: [
+				{
+					key: "s1",
+					title: "새벽",
+					artist: "여우",
+					album: "첫차",
+					length: "3:41",
+					source: "애플",
+					mp3: "여우-새벽.mp3",
+					lyrics: null,
+					art: null,
+					mp3Seconds: 221,
+					exists: false,
+					problems: ["가사가 없어요"],
+				},
+			],
+			files: [
+				{ id: "f1", name: "노래.txt", kind: "list", unused: false },
+				{ id: "f2", name: "여우-새벽.mp3", kind: "mp3", unused: false },
+			],
+			refused: [],
+		};
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		for (const name of ["노래", "곡 정보", "앨범아트", "가사"])
+			expect(screen.getByRole("region", { name })).toBeTruthy();
+		expect(
+			await screen.findByText("앨범아트, 가사 파일이 아직 없어요"),
+		).toBeTruthy();
+		expect(screen.getByText("1곡 추가").closest("button")?.disabled).toBe(true);
+		fireEvent.click(screen.getByText("제외"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/ingest/remove")?.body).toEqual({
+				song: "s1",
+			}),
+		);
+	});
+	it("가사 칸에 놓은 txt는 가사로 알린다", async () => {
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		const slot = screen.getByRole("region", { name: "가사" });
+		fireEvent.drop(slot, {
+			dataTransfer: { files: [new File(["x"], "말랑.txt")] },
+		});
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/ingest/hint")?.body).toEqual({
+				kind: "lyrics",
+				names: ["말랑.txt"],
+			}),
+		);
+	});
+});
+
+describe("이름", () => {
+	const files = import.meta.glob(
+		["./**/*.tsx", "./**/*.ts", "!./**/*.test.*"],
+		{
+			query: "?raw",
+			import: "default",
+			eager: true,
+		},
+	) as Record<string, string>;
+	it("옛 이름이 남지 않는다", () => {
+		const old = /꺼내기|노래 넣기|찾기|고치기|빼기/;
+		for (const [name, text] of Object.entries(files))
+			expect(old.test(text), name).toBe(false);
+	});
+});

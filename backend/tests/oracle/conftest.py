@@ -60,7 +60,7 @@ def _make_users(system: oracledb.Connection) -> None:
     )
     cur.execute(
         f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE TRIGGER, "
-        f"CREATE SEQUENCE TO {OWNER}"
+        f"CREATE SEQUENCE, CREATE PROCEDURE TO {OWNER}"
     )
     cur.execute(f'CREATE USER {APP} IDENTIFIED BY "{PASSWORD}"')
     cur.execute(f"GRANT CREATE SESSION TO {APP}")

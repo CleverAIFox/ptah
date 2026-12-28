@@ -35,6 +35,7 @@ APP_TABLES = (
     "track_change",
 )
 APP_VIEWS = ("free_track_id", "free_album_id")
+APP_FUNCTIONS = ("ptah_bytes",)
 
 
 class MigrationError(Exception):
@@ -149,7 +150,7 @@ def migrate(
 
 
 def grant(owner: oracledb.Connection, app_user: str) -> None:
-    """앱 사용자에게 필요한 표의 읽기·쓰기와 뷰 읽기만 준다."""
+    """앱 사용자에게 필요한 표의 읽기·쓰기, 뷰 읽기, 함수 실행만 준다."""
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,29}", app_user):
         raise MigrationError("앱 사용자 이름이 규칙에 맞지 않아요")
     cur = owner.cursor()
@@ -157,6 +158,8 @@ def grant(owner: oracledb.Connection, app_user: str) -> None:
         cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {app_user}")
     for view in (*APP_VIEWS, "schema_migration"):
         cur.execute(f"GRANT SELECT ON {view} TO {app_user}")
+    for function in APP_FUNCTIONS:
+        cur.execute(f"GRANT EXECUTE ON {function} TO {app_user}")
 
 
 def applied(conn: oracledb.Connection, owner: str) -> list[str]:

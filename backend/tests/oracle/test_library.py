@@ -249,3 +249,9 @@ def test_dump_reads_one_moment(lib: Library) -> None:
     }
     assert "art" not in tables["album"][0]
     assert lib.art_by_sha(tables["album"][0]["art_sha256"]) == JPEG
+
+
+def test_db_bytes_counts_the_owner_tables(lib: Library) -> None:
+    """앱 사용자로 붙어도 주인 스키마의 표 크기를 잰다(18GB 경고에 쓴다)."""
+    add(lib, song("크기"))
+    assert lib.db_bytes() > 0

@@ -6,11 +6,16 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from ptah import api, app, cli, gemma
+from ptah import app, cli, gemma, server
+from ptah.oracle import Offline
+
+
+def nowhere(_say):
+    raise Offline
 
 
 class FakeJob:
-    def __init__(self, command="lyrics", code=None):
+    def __init__(self, command="노래 추가", code=None):
         self.command, self.code = command, code
 
 
@@ -27,8 +32,7 @@ class FakeView:
 
 
 @pytest.fixture
-def side(monkeypatch):
-    monkeypatch.setattr(cli, "STOP", threading.Event())
+def side():
     w = app.Window()
     w.view = FakeView()  # pyright: ignore[reportAttributeAccessIssue]
     return w
@@ -39,23 +43,22 @@ def test_idle_window_closes(side):
 
 
 def test_busy_window_asks_first(side):
-    side.job = lambda: FakeJob("lyrics")
+    side.job = lambda: FakeJob("수정")
     assert side.on_closing() is False
     for _ in range(50):
         if side.view.scripts:
             break
         time.sleep(0.01)
-    assert "가사를 다듬고" in side.view.scripts[0]
+    assert "mp3를 다시 만들고" in side.view.scripts[0]
 
 
 @pytest.mark.parametrize(
     ("command", "said"),
     [
-        ("ingest", "노래를 넣고"),
-        ("words", "가사를 다시 다듬고"),
-        ("finish", "mp3를 만들고"),
-        ("run", "노래를 넣고 다듬고"),
-        ("export", "mp3를 내보내고"),
+        ("노래 추가", "노래를 추가하고"),
+        ("수정", "mp3를 다시 만들고"),
+        ("원래대로", "가사를 되돌리고"),
+        ("다운로드", "mp3를 다운로드하고"),
     ],
 )
 def test_every_job_has_words_for_the_close_question(side, command, said):
@@ -64,7 +67,7 @@ def test_every_job_has_words_for_the_close_question(side, command, said):
 
 
 def test_finished_job_does_not_ask(side):
-    side.job = lambda: FakeJob("mp3", code=0)
+    side.job = lambda: FakeJob("수정", code=0)
     assert side.on_closing() is True
 
 
@@ -72,7 +75,7 @@ def test_cancel_keeps_working(side):
     side.job = lambda: FakeJob()
     side.quit("cancel")
     time.sleep(0.1)
-    assert not side.view.destroyed.is_set() and not cli.STOP.is_set()
+    assert not side.view.destroyed.is_set() and not side.stop.is_set()
 
 
 def test_close_after_the_job(side):
@@ -92,7 +95,7 @@ def test_stop_now_stops_between_songs_and_unloads(side, monkeypatch):
     job = FakeJob()
     side.job = lambda: job
     side.quit("now")
-    assert cli.STOP.is_set() and called == ["내림"]
+    assert side.stop.is_set() and called == ["내림"]
     job.code = 1  # 명령이 곡 사이에서 멈춘다
     assert side.view.destroyed.wait(2)
 
@@ -159,14 +162,14 @@ BASE = "http://127.0.0.1:8433"
 
 
 def test_browser_has_no_app_doors():
-    client = TestClient(api.create_app(8433), base_url=BASE)
+    client = TestClient(server.create_app(nowhere, 8433), base_url=BASE)
     assert client.get("/api/app").json() == {"app": False}
     assert client.post("/api/app/quit", json={"when": "now"}).status_code == 404
 
 
 def test_app_doors_call_the_window():
     w = Recorder()
-    client = TestClient(api.create_app(8433, w), base_url=BASE)
+    client = TestClient(server.create_app(nowhere, 8433, w), base_url=BASE)
     assert client.get("/api/app").json() == {"app": True}
     assert client.post("/api/app/quit", json={"when": "after"}).status_code == 200
     assert client.post("/api/app/front", json={}).status_code == 200
@@ -177,7 +180,7 @@ def test_app_doors_call_the_window():
 def test_app_doors_keep_the_same_guard():
     """다른 출처의 쓰기와 폼 요청은 앱 문에서도 거부한다."""
     w = Recorder()
-    client = TestClient(api.create_app(8433, w), base_url=BASE)
+    client = TestClient(server.create_app(nowhere, 8433, w), base_url=BASE)
     other = client.post(
         "/api/app/quit",
         json={"when": "now"},
@@ -195,13 +198,19 @@ def test_app_doors_keep_the_same_guard():
 # ── 켜질 때 정리, 창에 놓은 파일
 
 
-def test_cleanup_on_start_waits_when_offline(caplog):
-    """인터넷이 없으면 정리를 다음에 한다. 앱은 그대로 켜진다."""
+def test_close_reasons_are_logged(side, caplog):
+    """창이 닫히는 길마다 까닭을 남긴다(저절로 닫힘 보고의 까닭을 찾으려고)."""
     import logging
 
     caplog.set_level(logging.INFO, "ptah")
-    app._cleanup()  # 시험의 PTAH_URL은 아무도 듣지 않는 자리다
-    assert "다음에 함" in caplog.text
+    assert side.on_closing() is True
+    assert "창 닫힘: 닫기 누름" in caplog.text
+    side.job = lambda: FakeJob()
+    side.closing = False
+    side.quit("now")
+    side.job = lambda: None
+    assert side.view.destroyed.wait(2)
+    assert "화면에서 고른 닫기(now)" in caplog.text
 
 
 class FakeDocument:
@@ -247,8 +256,8 @@ def test_built_screen_is_served_once(tmp_path, monkeypatch):
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "a.txt").write_text(folder, encoding="utf-8")
     (tmp_path / "index.html").write_text("<!doctype html>화면", encoding="utf-8")
-    monkeypatch.setattr(api, "SCREEN", tmp_path)
-    made = api.create_app(8433)
+    monkeypatch.setattr(server, "SCREEN", tmp_path)
+    made = server.create_app(nowhere, 8433)
     client = TestClient(made, base_url=BASE)
     for folder in ("assets", "brand", "fonts"):
         assert client.get(f"/{folder}/a.txt").text == folder

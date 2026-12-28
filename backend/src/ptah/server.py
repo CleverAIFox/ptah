@@ -1,0 +1,1041 @@
+"""화면이 부르는 서버(ADR-0013). 같은 맥 안(127.0.0.1)에서만 받는다.
+
+- 이 서버가 DB와 Object Storage에 바로 붙는다.
+  화면(JS)에는 열쇠도 서명한 주소도 가지 않는다.
+- 재생은 범위 요청을 Object Storage에 그대로 넘겨 206으로 답한다. 디스크에 두지 않는다.
+- 앨범아트는 DB에서 읽어 메모리에만 둔다. 웹뷰가 디스크에 두지 않게 no-store로 준다.
+- 다른 웹 페이지가 보내는 쓰기 요청과 다른 이름(`Host`)으로 들어온 요청은 거부한다.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import batch, edits, golden, mp3
+from .context import Context
+from .ingest import Basket, Entry, Problem, parse_length, view
+from .judge import JUDGE_VERSION, undo
+from .layout import LAYOUT_VERSION, space
+from .library import DB_WARN, Change, EditRow, LibraryProblem
+from .lyrics import RULE_VERSION
+from .objects import ObjectProblem
+from .oracle import WAKING, Asleep, Offline
+from .polish import CHECK_VERSION, POLISH_VERSION
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("PTAH_PORT", "8433"))
+DEV_ORIGINS = [o for o in os.environ.get("PTAH_DEV_ORIGIN", "").split(",") if o]
+log = logging.getLogger("ptah.server")
+FILE_MISSING = (
+    "고른 파일을 찾지 못했어요. 파일이 그 자리에 있는지 보고 다시 골라 주세요"
+)
+UNEXPECTED = (
+    "예상하지 못한 문제로 멈췄어요. 기록을 남겼어요. "
+    "다시 해 보고, 또 그러면 알려 주세요"
+)
+OFFLINE = "인터넷에 연결되지 않았어요"
+SCREEN = Path(
+    os.environ.get("PTAH_SCREEN") or Path(__file__).parents[3] / "frontend" / "dist"
+)
+_SAFE = {"GET", "HEAD", "OPTIONS"}
+_RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def made_label(model: str) -> str:
+    """다듬은 가사에 적는 판과 모델."""
+    versions = f"규칙{RULE_VERSION} 줄{LAYOUT_VERSION} 교정{POLISH_VERSION}"
+    return f"{versions} 검사{CHECK_VERSION} 판정{JUDGE_VERSION} {model}"
+
+
+def _names(port: int) -> tuple[set[str], set[str]]:
+    hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
+    origins = {f"http://{h}" for h in hosts} | set(DEV_ORIGINS)
+    return hosts | {h.removeprefix("http://") for h in DEV_ORIGINS}, origins
+
+
+@dataclass
+class Job:
+    """오래 걸리는 일 하나. 화면은 단계와 진행만 사람 말로 보인다."""
+
+    command: str
+    code: int | None = None
+    step: int = 0  # 곡 넣기의 단계(1~7). 다른 일은 0
+    stage: str = ""
+    current: str = ""
+    done: int = 0
+    total: int | None = None
+    problems: list[str] = field(default_factory=list)
+    message: str = ""  # 끝났을 때 보일 한 줄
+    left: list[str] = field(default_factory=list)  # 지우지 못하고 남은 것
+
+    def progress(self, step: int, stage: str, done: int, total: int, text: str) -> None:
+        """batch.Progress와 같은 모양."""
+        self.step, self.stage = step, stage
+        self.done, self.total, self.current = done, total, text
+
+    def view(self) -> dict[str, object]:
+        """화면에 주는 모양(api.ts의 Job)."""
+        keys = (
+            "command",
+            "code",
+            "step",
+            "stage",
+            "current",
+            "done",
+            "total",
+            "problems",
+            "message",
+            "left",
+        )
+        return {k: getattr(self, k) for k in keys}
+
+
+class Window(Protocol):
+    """맥 앱의 창. `ptah serve`로 브라우저에서 열 때는 없다."""
+
+    def quit(self, when: str) -> None:
+        """after: 하던 일이 끝나면 끈다. now: 지금 끈다. cancel: 끄지 않는다."""
+
+    def front(self) -> None:
+        """창을 앞으로 가져온다."""
+
+    def update(self) -> dict[str, object]:
+        """새 판이 있는지."""
+        ...
+
+    def install(self) -> dict[str, object]:
+        """새 판으로 바꾼다."""
+        ...
+
+
+# ── 요청의 모양
+class Ids(BaseModel):
+    """곡 번호들."""
+
+    ids: list[int]
+
+
+class EditBody(BaseModel):
+    """고칠 값. 빈 칸(None)은 그대로 둔다. 앨범아트는 base64."""
+
+    ids: list[int]
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    length: str | None = None
+    source: Literal["애플", "벅스"] | None = None
+    lyrics: str | None = None
+    art: str | None = None
+
+
+class Name(BaseModel):
+    """플레이리스트 이름."""
+
+    name: str
+
+
+class Order(BaseModel):
+    """플레이리스트의 곡과 차례."""
+
+    ids: list[int]
+
+
+class Verdict(BaseModel):
+    """확인 필요에서 고른 답."""
+
+    track_id: int
+    line: int
+    before: str
+    after: str
+    right: bool
+
+
+class Paste(BaseModel):
+    """붙여 넣은 곡 정보나 가사."""
+
+    kind: Literal["list", "lyrics"]
+    text: str
+
+
+class Pick(BaseModel):
+    """칸마다 파일 고르기."""
+
+    kind: Literal["mp3", "list", "art", "lyrics"]
+
+
+class Hint(BaseModel):
+    """놓은 파일 이름과 떨어진 칸."""
+
+    kind: Literal["mp3", "list", "art", "lyrics"]
+    names: list[str]
+
+
+class Line(BaseModel):
+    """곡 한 줄의 네 칸과 출처."""
+
+    title: str
+    artist: str
+    album: str
+    length: str
+    source: Literal["애플", "벅스"] = "애플"
+    lyrics: str = ""
+
+    def entry(self) -> Entry:
+        """칸을 다듬어 Entry로."""
+        title, artist, album = (
+            v.strip() for v in (self.title, self.artist, self.album)
+        )
+        if not (title and artist and album):
+            raise Problem("곡명, 가수, 앨범 중 빈칸이 있어요")
+        return Entry(title, artist, album, parse_length(self.length), self.source)
+
+
+class Assign(BaseModel):
+    """짝이 없는 파일을 곡에 붙인다."""
+
+    file: str
+    song: str
+
+
+class SongKey(BaseModel):
+    """넣기 계획의 곡."""
+
+    song: str
+
+
+class FileId(BaseModel):
+    """넣기 계획의 파일."""
+
+    file: str
+
+
+class Quit(BaseModel):
+    """창을 닫을 때 고른 것."""
+
+    when: Literal["after", "now", "cancel"]
+
+
+class Folder(BaseModel):
+    """다운로드할 곡. all이면 전부."""
+
+    ids: list[int] = []
+    all: bool = False
+
+
+def _osascript(script: str) -> str | None:
+    done = subprocess.run(
+        ["osascript", "-e", script], capture_output=True, text=True, check=False
+    )
+    return None if done.returncode else (done.stdout.strip() or None)
+
+
+def _quote(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def choose_folder(prompt: str) -> str | None:
+    """맥의 폴더 창. 웹 페이지는 고른 폴더의 전체 경로를 모른다(ADR-0004)."""
+    return _osascript(f"POSIX path of (choose folder with prompt {_quote(prompt)})")
+
+
+def choose_files(prompt: str, kinds: tuple[str, ...] = ()) -> list[Path]:
+    """맥의 파일 창. 고르지 않으면 빈 목록."""
+    types = ""
+    if kinds:
+        types = " of type {" + ", ".join(_quote(k) for k in kinds) + "}"
+    script = (
+        f"set picked to choose file with prompt {_quote(prompt)}{types}"
+        " with multiple selections allowed\n"
+        'set out to ""\n'
+        "repeat with f in picked\n"
+        "set out to out & POSIX path of f & linefeed\n"
+        "end repeat\n"
+        "out"
+    )
+    found = _osascript(script)
+    return [Path(line) for line in found.splitlines() if line] if found else []
+
+
+_KINDS = {
+    "mp3": ("노래(mp3)를 고르세요", ("mp3",)),
+    "list": ("곡 정보(txt)를 고르세요", ("txt",)),
+    "art": ("앨범아트를 고르세요", ("jpg", "jpeg", "jfif", "png")),
+    "lyrics": ("가사(txt)를 고르세요", ("txt",)),
+}
+
+
+def _song(r: dict[str, Any]) -> dict[str, object]:
+    return {
+        "id": r["track_id"],
+        "title": r["title"],
+        "artist": r["artist"],
+        "album": r["album"],
+        "albumId": r["album_id"],
+        "seconds": r["seconds"],
+        # 그림이 바뀌면 주소도 바뀐다(지문의 앞부분)
+        "art": f"/api/art/{r['album_id']}?v={str(r['art_sha256'])[:12]}",
+        "verified": bool(r["verified"]),
+    }
+
+
+Opener = Callable[[Callable[[str, float], None]], Context]
+
+
+def create_app(
+    open_context: Opener,
+    port: int = PORT,
+    window: Window | None = None,
+    tools: Callable[[Context, Job], batch.Tools] | None = None,
+    work: Path = batch.WORK,
+) -> FastAPI:
+    """서버를 만든다. 보관함은 `open_context`가 연다(깨우기 포함, 따로 도는 줄에서)."""
+    app = FastAPI(title="Ptah", docs_url=None, redoc_url=None, openapi_url=None)
+    hosts, origins = _names(port)
+    basket = Basket()
+    app.state.basket = basket
+    jobs: dict[str, Job | None] = {"job": None}
+    lock = threading.Lock()
+    stop = threading.Event()
+    opened: dict[str, Any] = {
+        "ctx": None,
+        "state": "opening",
+        "text": "",
+        "done": 0.0,
+        "error": "",
+    }
+
+    def opening() -> None:
+        def say(text: str, done: float) -> None:
+            opened.update(state="waking", text=text, done=done)
+
+        try:
+            ctx = open_context(say)
+            opened.update(ctx=ctx, state="ready", text="", error="")
+            ctx.on_open()
+        except Offline:
+            opened.update(state="offline", text=OFFLINE)
+        except Asleep as e:
+            opened.update(state="asleep", text=str(e))
+        except Exception:
+            log.exception("보관함을 열지 못함")
+            opened.update(state="error", text="보관함을 열지 못했어요. 기록을 남겼어요")
+
+    def reopen() -> None:
+        opened.update(state="opening", text="", done=0.0)
+        threading.Thread(target=opening, daemon=True).start()
+
+    app.state.reopen = reopen
+    app.state.job = lambda: jobs["job"]
+    app.state.stop = stop
+    app.state.context = lambda: opened["ctx"]
+    reopen()
+
+    @app.middleware("http")
+    async def same_machine_only(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.headers.get("host", "") not in hosts:
+            return JSONResponse({"detail": "다른 이름으로 들어온 요청"}, 421)
+        if request.method not in _SAFE:
+            origin = request.headers.get("origin")
+            site = request.headers.get("sec-fetch-site", "same-origin")
+            if (origin is not None and origin not in origins) or site not in (
+                "same-origin",
+                "none",
+            ):
+                return JSONResponse({"detail": "다른 곳에서 온 쓰기 요청"}, 403)
+            kind = request.headers.get("content-type", "")
+            if not kind.startswith("application/json"):
+                return JSONResponse({"detail": "JSON으로 보내세요"}, 415)
+        return await call_next(request)
+
+    @app.exception_handler(Offline)
+    async def offline(_request: Request, _exc: Offline) -> JSONResponse:
+        opened.update(state="offline", text=OFFLINE)
+        return JSONResponse({"detail": OFFLINE, "offline": True}, 503)
+
+    def ctx() -> Context:
+        found = opened["ctx"]
+        if found is None:
+            raise HTTPException(503, opened["text"] or WAKING)
+        return found
+
+    def guard[T](work: Callable[[], T]) -> T:
+        try:
+            return work()
+        except Offline:
+            raise
+        except (Problem, LibraryProblem, edits.EditProblem, ObjectProblem) as e:
+            raise HTTPException(400, str(e)) from e
+        except FileNotFoundError as e:
+            log.warning("파일 없음: %s", e)
+            raise HTTPException(400, FILE_MISSING) from e
+
+    # ── 상태
+    measured: dict[str, float] = {"at": -1e9, "bytes": 0}
+
+    def db_size(c: Context) -> int:
+        """DB가 쓰는 양. 10분에 한 번만 잰다."""
+        if time.monotonic() - measured["at"] > 600:
+            measured.update(at=time.monotonic(), bytes=c.lib.db_bytes())
+        return int(measured["bytes"])
+
+    @app.get("/api/status")
+    def status() -> dict[str, object]:
+        out: dict[str, object] = {
+            "state": opened["state"],
+            "text": opened["text"],
+            "done": opened["done"],
+        }
+        c = opened["ctx"]
+        if c is None:
+            return out
+
+        def read() -> dict[str, object]:
+            counts = c.lib.status()
+            last = c.lib.last_change()
+            return {
+                **out,
+                **counts,
+                "review": len(_unsure(c)),
+                "usage": c.lib.usage(),
+                "db": {"bytes": db_size(c), "warn": DB_WARN},
+                "backup": c.backups.view(),
+                "undo": None
+                if last is None
+                else {
+                    "id": last["change_set_id"],
+                    "kind": last["kind"],
+                    "songs": last["songs"],
+                },
+                "pending": [p.name for p in batch.pending(work)],
+            }
+
+        return guard(read)
+
+    @app.post("/api/reopen")
+    def again() -> dict[str, str]:
+        """연결 안 됨이나 깨우기 실패 뒤에 다시 연다."""
+        if opened["state"] in ("offline", "asleep", "error"):
+            reopen()
+        return {"state": opened["state"]}
+
+    # ── 곡
+    @app.get("/api/songs")
+    def songs() -> list[dict[str, object]]:
+        return guard(lambda: [_song(r) for r in ctx().lib.songs()])
+
+    @app.get("/api/songs/{track_id}")
+    def song(track_id: int) -> dict[str, object]:
+        def read() -> dict[str, object]:
+            r = ctx().lib.song(track_id)
+            if r is None:
+                raise HTTPException(404, "없는 노래예요")
+            return {
+                **_song(r),
+                "lyrics": r["lyrics"] or "",
+                "source": r["source"],
+                "edits": [
+                    {
+                        "line": e["line_no"],
+                        "before": e["before"],
+                        "after": e["after"],
+                        "applied": bool(e["applied"]),
+                        "verdict": e["verdict"],
+                    }
+                    for e in ctx().lib.edits_of(track_id)
+                ],
+            }
+
+        return guard(read)
+
+    @app.get("/api/art/{album_id}")
+    def art(album_id: int) -> Response:
+        """앨범아트. 메모리에만 둔다."""
+
+        def read() -> Response:
+            c = ctx()
+            found = c.art.get(album_id, lambda: c.lib.art(album_id))
+            if found is None:
+                raise HTTPException(404, "없는 앨범아트")
+            data, mime = found
+            return Response(data, media_type=mime, headers=NO_STORE)
+
+        return guard(read)
+
+    def _stream(track_id: int, request: Request, attach: bool) -> Response:
+        c = ctx()
+        r = c.lib.song(track_id)
+        if r is None:
+            raise HTTPException(404, "없는 노래예요")
+        start = end = None
+        if spec := request.headers.get("range"):
+            m = _RANGE.match(spec.strip())
+            if not m or (not m[1] and not m[2]):
+                raise HTTPException(416, "범위가 맞지 않아요")
+            if m[1]:
+                start, end = int(m[1]), int(m[2]) if m[2] else None
+            else:  # 끝에서 n바이트
+                size = int(r["mp3_bytes"])
+                start, end = max(0, size - int(m[2])), None
+        try:
+            got = c.objects.ranged(str(r["mp3_key"]), start, end)
+        except ObjectProblem as e:
+            if "범위" in str(e):
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{r['mp3_bytes']}"},
+                )
+            raise
+        headers = {
+            **NO_STORE,
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(got.length),
+        }
+        if got.status == 206:
+            headers["Content-Range"] = f"bytes {got.start}-{got.end}/{got.size}"
+        if attach:
+            name = mp3.file_name(str(r["artist"]), str(r["title"]))
+            from urllib.parse import quote
+
+            headers["Content-Disposition"] = (
+                f"attachment; filename*=UTF-8''{quote(name)}"
+            )
+        return StreamingResponse(
+            got.body, status_code=got.status, media_type="audio/mpeg", headers=headers
+        )
+
+    @app.get("/api/play/{track_id}")
+    def play(track_id: int, request: Request) -> Response:
+        """완성본을 재생한다. 범위 요청을 그대로 넘긴다."""
+        return guard(lambda: _stream(track_id, request, False))
+
+    # ── 수정, 삭제, 되돌리기
+    def _change(body: EditBody) -> Change:
+        art = mime = None
+        if body.art:
+            try:
+                art = base64.b64decode(body.art, validate=True)
+            except binascii.Error as e:
+                raise Problem("앨범아트를 읽지 못했어요") from e
+            if art.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif art.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            else:
+                raise Problem("앨범아트가 JPEG나 PNG가 아니에요")
+        ms = parse_length(body.length) if body.length else None
+        return Change(
+            title=body.title,
+            artist=body.artist,
+            album=body.album,
+            art=art,
+            art_mime=mime,
+            duration_ms=ms,
+            source=body.source,
+            lyrics=body.lyrics,
+        )
+
+    @app.post("/api/edit")
+    def edit(body: EditBody) -> dict[str, object]:
+        """여러 곡을 고친다. mp3를 다시 만드는 일이라 일로 띄운다."""
+        change = guard(lambda: _change(body))
+
+        def run(job: Job) -> int:
+            c = ctx()
+            job.progress(0, "mp3 다시 만드는 중", 0, len(body.ids), "")
+            edits.edit(
+                c.lib,
+                c.objects,
+                body.ids,
+                change,
+                progress=lambda d, t: job.progress(0, "mp3 다시 만드는 중", d, t, ""),
+                root=work,
+            )
+            c.changed(art=change.art is not None or change.album is not None)
+            n = len(body.ids)
+            job.message = f"{n}곡을 수정했어요" if n > 1 else "수정했어요"
+            return 0
+
+        return start("수정", run)
+
+    @app.post("/api/delete")
+    def delete(body: Ids) -> dict[str, object]:
+        def write() -> dict[str, object]:
+            c = ctx()
+            change_set = edits.delete(c.lib, body.ids)
+            c.changed()
+            return {"undo": change_set}
+
+        return guard(write)
+
+    @app.post("/api/undo")
+    def undo_last() -> dict[str, object]:
+        def write() -> dict[str, object]:
+            c = ctx()
+            last = c.lib.last_change()
+            if last is None:
+                raise edits.EditProblem("되돌릴 것이 없어요")
+            done = edits.undo(c.lib, c.objects, int(last["change_set_id"]))
+            c.changed(art=True)
+            return {"kind": done.kind, "songs": len(done.tracks)}
+
+        return guard(write)
+
+    # ── 플레이리스트
+    @app.get("/api/playlists")
+    def playlists() -> list[dict[str, object]]:
+        return guard(
+            lambda: [
+                {"id": p["playlist_id"], "name": p["name"], "tracks": p["tracks"]}
+                for p in ctx().lib.playlists()
+            ]
+        )
+
+    @app.post("/api/playlists")
+    def new_playlist(body: Name) -> dict[str, object]:
+        def write() -> dict[str, object]:
+            c = ctx()
+            made = c.lib.new_playlist(body.name.strip())
+            c.changed()
+            return {"id": made}
+
+        return guard(write)
+
+    @app.post("/api/playlists/{playlist_id}/name")
+    def rename(playlist_id: int, body: Name) -> dict[str, bool]:
+        def write() -> dict[str, bool]:
+            c = ctx()
+            c.lib.rename_playlist(playlist_id, body.name.strip())
+            c.changed()
+            return {"ok": True}
+
+        return guard(write)
+
+    @app.post("/api/playlists/{playlist_id}/delete")
+    def drop(playlist_id: int) -> dict[str, bool]:
+        def write() -> dict[str, bool]:
+            c = ctx()
+            c.lib.drop_playlist(playlist_id)
+            c.changed()
+            return {"ok": True}
+
+        return guard(write)
+
+    @app.post("/api/playlists/{playlist_id}/tracks")
+    def order(playlist_id: int, body: Order) -> dict[str, bool]:
+        def write() -> dict[str, bool]:
+            c = ctx()
+            c.lib.set_playlist(playlist_id, body.ids)
+            c.changed()
+            return {"ok": True}
+
+        return guard(write)
+
+    # ── 확인 필요(판정자가 모른다고 한 고침)
+    @app.get("/api/review")
+    def review() -> list[dict[str, object]]:
+        return guard(lambda: _unsure(ctx()))
+
+    @app.post("/api/review")
+    def answer(body: Verdict) -> dict[str, object]:
+        """맞아요는 판정만 적는다.
+
+        원래대로는 그 곡 가사를 되돌리고 mp3를 다시 만든다.
+        """
+        pairs = golden.read()
+        pairs.append(golden.Pair(body.before, body.after, body.right))
+        golden.write(pairs)
+        if body.right:
+
+            def mark() -> dict[str, object]:
+                ctx().lib.set_verdict(
+                    body.track_id, body.line, body.before, body.after, "맞음"
+                )
+                ctx().changed()
+                return {"command": None}
+
+            return guard(mark)
+
+        def run(job: Job) -> int:
+            c = ctx()
+            row = c.lib.song(body.track_id)
+            if row is None:
+                raise edits.EditProblem("없는 노래예요")
+            lines: list[str] = str(row["lyrics"] or "").split("\n")
+            no = body.line
+            old = (
+                undo(lines[no - 1], body.before, body.after)
+                if no <= len(lines)
+                else None
+            )
+            if old is None:
+                raise edits.EditProblem("고친 자리를 찾지 못했어요")
+            lines[no - 1] = space(old, c.lib.keep_words())
+            rows = [
+                EditRow(
+                    e["line_no"],
+                    e["before"],
+                    e["after"],
+                    False
+                    if (e["line_no"], e["before"], e["after"])
+                    == (no, body.before, body.after)
+                    else bool(e["applied"]),
+                    "틀림"
+                    if (e["line_no"], e["before"], e["after"])
+                    == (no, body.before, body.after)
+                    else e["verdict"],
+                )
+                for e in c.lib.edits_of(body.track_id)
+            ]
+            job.progress(0, "mp3 다시 만드는 중", 0, 1, "")
+            edits.edit(
+                c.lib,
+                c.objects,
+                [body.track_id],
+                Change(lyrics="\n".join(lines)),
+                {body.track_id: rows},
+                root=work,
+            )
+            c.changed()
+            job.message = "원래대로 돌렸어요"
+            return 0
+
+        return start("원래대로", run)
+
+    # ── 노래 추가
+    def plan() -> dict[str, object]:
+        c = opened["ctx"]
+        known: set[tuple[str, str]] = set()
+        if c is not None:
+            pairs = [
+                (s.entry.artist, s.entry.title) for s in basket.plan().songs if s.entry
+            ]
+            known = {(a.lower(), t.lower()) for a, t in c.lib.exists(pairs)}
+        return view(basket.plan(known), basket.version)
+
+    @app.get("/api/ingest")
+    def show_plan() -> dict[str, object]:
+        return guard(plan)
+
+    @app.post("/api/ingest/pick")
+    def pick(body: Pick) -> dict[str, object]:
+        prompt, kinds = _KINDS[body.kind]
+        if paths := choose_files(prompt, kinds):
+            text = body.kind if body.kind in ("list", "lyrics") else None
+            basket.add_paths(paths, text)
+        return guard(plan)
+
+    @app.post("/api/ingest/hint")
+    def hint(body: Hint) -> dict[str, object]:
+        """창에 놓은 txt가 떨어진 칸. 곡 정보 칸이면 목록, 가사 칸이면 가사다."""
+        if body.kind in ("list", "lyrics"):
+            basket.hint(body.kind, body.names)
+        return guard(plan)
+
+    @app.post("/api/ingest/empty")
+    def empty(body: Pick) -> dict[str, object]:
+        """한 칸을 비운다."""
+        for f in [f for f in basket.files if f.kind == body.kind]:
+            basket.remove_file(f.id)
+        return guard(plan)
+
+    @app.post("/api/ingest/paste")
+    def paste(body: Paste) -> dict[str, object]:
+        basket.paste(body.kind, body.text)
+        return guard(plan)
+
+    @app.post("/api/ingest/one")
+    def one(body: Line) -> dict[str, object]:
+        def write() -> dict[str, object]:
+            basket.one(body.entry(), body.lyrics)
+            return plan()
+
+        return guard(write)
+
+    @app.post("/api/ingest/assign")
+    def assign(body: Assign) -> dict[str, object]:
+        def write() -> dict[str, object]:
+            basket.assign(body.file, body.song)
+            return plan()
+
+        return guard(write)
+
+    @app.post("/api/ingest/remove")
+    def remove(body: SongKey) -> dict[str, object]:
+        basket.remove(body.song)
+        return guard(plan)
+
+    @app.post("/api/ingest/remove-file")
+    def remove_file(body: FileId) -> dict[str, object]:
+        basket.remove_file(body.file)
+        return guard(plan)
+
+    @app.post("/api/ingest/clear")
+    def clear() -> dict[str, object]:
+        basket.clear()
+        return guard(plan)
+
+    def batch_tools(c: Context, job: Job) -> batch.Tools:
+        if tools is not None:
+            return tools(c, job)
+        from .gemma import JUDGE, MODEL, ask_gemma, ask_judge
+
+        def progress(step: int, stage: str, done: int, total: int, text: str) -> None:
+            if stop.is_set() and step == 3:
+                raise KeyboardInterrupt  # 곡과 곡 사이에서 멈춘다. 다시 하면 이어 한다
+            job.progress(step, stage, done, total, text)
+
+        return batch.Tools(
+            c.lib,
+            c.objects,
+            c.bucket,
+            ask_gemma(),
+            ask_judge(),
+            made_label(f"{MODEL} {JUDGE}"),
+            progress,
+        )
+
+    def _serving() -> Any:
+        if tools is not None:
+            from contextlib import nullcontext
+
+            return nullcontext()
+        from .gemma import serving
+
+        return serving()
+
+    def _finish(job: Job, state: batch.State) -> int:
+        job.left = state.left
+        n = len(state.track_ids)
+        job.message = f"{n}곡을 추가했어요"
+        basket.clear()
+        ctx().changed()
+        return 0
+
+    @app.post("/api/batch")
+    def add() -> dict[str, object]:
+        """일곱 단계로 곡을 넣는다."""
+        the_plan = guard(lambda: basket.plan())
+        if not the_plan.ready:
+            raise HTTPException(400, "맞지 않는 곡이 있어요. 아직 추가하지 않았어요")
+
+        def run(job: Job) -> int:
+            c = ctx()
+            with _serving():
+                state = batch.run(the_plan, batch_tools(c, job), work)
+            return _finish(job, state)
+
+        return start("노래 추가", run)
+
+    @app.post("/api/batch/resume")
+    def resume() -> dict[str, object]:
+        """끝나지 않은 묶음을 이어 한다."""
+        waiting = batch.pending(work)
+        if not waiting:
+            raise HTTPException(400, "계속할 노래 추가가 없어요")
+
+        def run(job: Job) -> int:
+            c = ctx()
+            folder = waiting[0]
+            with _serving():
+                state = batch.resume(folder, batch.load(folder), batch_tools(c, job))
+            return _finish(job, state)
+
+        return start("노래 추가", run)
+
+    @app.post("/api/batch/abandon")
+    def abandon() -> dict[str, object]:
+        """저장하기 전에 멈춘 묶음을 치운다."""
+
+        def write() -> dict[str, object]:
+            c = ctx()
+            for folder in batch.pending(work):
+                batch.abandon(folder, batch_tools(c, Job("치우기")))
+            return {"pending": [p.name for p in batch.pending(work)]}
+
+        try:
+            return guard(write)
+        except batch.BatchProblem as e:
+            raise HTTPException(400, str(e)) from e
+
+    # ── 다운로드
+    @app.post("/api/download")
+    def download(body: Folder) -> dict[str, object]:
+        """폴더를 골라 완성본을 받는다. 같은 이름이 있으면 번호를 붙인다."""
+        folder = choose_folder("mp3를 받을 폴더를 고르세요")
+        if folder is None:
+            return {"command": None}
+
+        def run(job: Job) -> int:
+            c = ctx()
+            rows = c.lib.songs()
+            wanted = set(body.ids)
+            rows = [r for r in rows if body.all or r["track_id"] in wanted]
+            for i, r in enumerate(rows, 1):
+                job.progress(0, "다운로드 중", i - 1, len(rows), str(r["title"]))
+                name = mp3.file_name(str(r["artist"]), str(r["title"]))
+                target = Path(folder) / name
+                n = 2
+                while target.exists():
+                    target = Path(folder) / f"{Path(name).stem} ({n}).mp3"
+                    n += 1
+                c.objects.download(str(r["mp3_key"]), target)
+            job.message = f"{len(rows)}곡을 받았어요"
+            return 0
+
+        return start("다운로드", run)
+
+    # ── 일
+    def start(name: str, command: Callable[[Job], int]) -> dict[str, object]:
+        with lock:
+            now = jobs["job"]
+            if now is not None and now.code is None:
+                raise HTTPException(409, f"{now.command}이 아직 돌고 있어요")
+            stop.clear()
+            job = jobs["job"] = Job(name)
+
+        def work() -> None:
+            try:
+                job.code = command(job)
+            except KeyboardInterrupt:
+                job.message = "일시정지했어요. 계속을 누르면 멈춘 곳부터 해요"
+                job.code = 1
+            except batch.BatchProblem as e:
+                job.message = str(e)
+                job.problems = e.problems
+                job.step = e.step
+                job.code = 1
+            except (Problem, LibraryProblem, edits.EditProblem, ObjectProblem) as e:
+                job.message = str(e)
+                job.code = 1
+            except Offline:
+                job.message = OFFLINE
+                job.code = 1
+            except FileNotFoundError:
+                log.exception("파일 없음")
+                job.message = FILE_MISSING
+                job.code = 1
+            except Exception:
+                log.exception("%s 중 예상하지 못한 오류", name)
+                job.message = UNEXPECTED
+                job.code = 1
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"command": name}
+
+    @app.post("/api/jobs/stop")
+    def stop_job() -> dict[str, bool]:
+        job = jobs["job"]
+        running = job is not None and job.code is None
+        if running:
+            stop.set()
+        return {"stopping": running}
+
+    @app.get("/api/jobs/current")
+    def current() -> dict[str, object] | None:
+        job = jobs["job"]
+        return None if job is None else job.view()
+
+    # ── 앱 창
+    @app.get("/api/app")
+    def in_app() -> dict[str, object]:
+        return {"app": window is not None}
+
+    def need_window() -> Window:
+        if window is None:
+            raise HTTPException(404, "앱 창에서만 됩니다")
+        return window
+
+    @app.post("/api/app/quit")
+    def quit_app(body: Quit) -> dict[str, str]:
+        need_window().quit(body.when)
+        return {"when": body.when}
+
+    @app.post("/api/app/front")
+    def to_front() -> dict[str, bool]:
+        need_window().front()
+        return {"ok": True}
+
+    @app.get("/api/app/update")
+    def new_version() -> dict[str, object]:
+        return need_window().update()
+
+    @app.post("/api/app/update")
+    def install_version() -> dict[str, object]:
+        return need_window().install()
+
+    if SCREEN.is_dir():
+        app.mount("/assets", StaticFiles(directory=SCREEN / "assets"), "assets")
+
+        @app.get("/{path:path}")
+        def screen(path: str) -> FileResponse:
+            target = (SCREEN / path).resolve()
+            if path and target.is_file() and SCREEN.resolve() in target.parents:
+                return FileResponse(target)
+            return FileResponse(SCREEN / "index.html")
+
+    return app
+
+
+def _unsure(c: Context) -> list[dict[str, object]]:
+    """판정자가 모른다고 한 고침 가운데 아직 답하지 않은 것."""
+    known = {(p.before, p.after) for p in golden.read()}
+    out = []
+    for r in c.lib.unsure():
+        if (r["before"], r["after"]) in known:
+            continue
+        song = c.lib.song(int(r["track_id"]))
+        lines = (song["lyrics"] if song else "").split("\n") if song else []
+        no = int(r["line_no"])
+        out.append(
+            {
+                "trackId": r["track_id"],
+                "line": no,
+                "before": r["before"],
+                "after": r["after"],
+                "text": lines[no - 1] if 0 < no <= len(lines) else "",
+                "where": r["place"],
+            }
+        )
+    return out
+
+
+def open_real(say: Callable[[str, float], None]) -> Context:
+    """키체인의 값으로 진짜 오라클, Object Storage, 허깅페이스에 붙는다."""
+    from .backup import HfBucket
+    from .library import Library
+    from .objects import OciObjects
+    from .oracle import Database
+
+    database = Database()
+    database.open(say)
+    return Context(Library(database.connect), OciObjects(), HfBucket())
+
+
+def serve(port: int = PORT) -> None:
+    """같은 맥 안에서만 서버를 연다."""
+    import uvicorn
+
+    uvicorn.run(create_app(open_real, port), host=HOST, port=port, log_level="warning")
+
+
+def _unused(_: Iterator[bytes]) -> None:  # pragma: no cover - 타입 검사용
+    pass

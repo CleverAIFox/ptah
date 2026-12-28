@@ -1,14 +1,21 @@
 """맥 앱. 창과 서버가 한 프로세스에 있다. 창을 닫으면 모두 꺼진다(ADR-0010).
 
-창은 pywebview(WKWebView)로 띄우고, 같은 프로세스 안의 서버(`api.create_app`)를 연다.
-서버는 지금처럼 127.0.0.1에서만 받고 같은 보안 검사를 거친다.
+창은 pywebview(WKWebView)로 띄우고, 같은 프로세스 안의 서버(`server.create_app`)를 연다.
+서버는 127.0.0.1에서만 받고 같은 보안 검사를 거친다.
 이미 켜져 있으면 새로 켜지 않고 켜져 있는 창을 앞으로 가져온다.
-원본은 Cloudflare에 있고 이 맥에는 잠금 파일만 둔다(ADR-0011).
+원본은 오라클에 있고 이 맥에는 잠금 파일과 기록만 둔다(ADR-0013).
+
+창이 저절로 닫힌다는 보고가 있었으나 맥의 기록에서 까닭을 찾지 못했다.
+그래서 창이 닫히는 길마다 까닭을 기록(~/Library/Logs/Ptah/ptah.log)에 남긴다:
+닫기 누름, 앱이 스스로 닫음, 신호(SIGTERM 등), 잡지 못한 예외, 서버가 멈춤, 비정상 종료.
 """
 
+import faulthandler
 import fcntl
 import json
+import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -17,8 +24,8 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import cli, cloud, gemma, update
-from .api import HOST, PORT, create_app
+from . import gemma, update
+from .server import HOST, PORT, create_app, open_real
 from .turn import state
 
 if TYPE_CHECKING:
@@ -28,13 +35,20 @@ if TYPE_CHECKING:
 
 TITLE = "Ptah"
 _DOING = {
-    "ingest": "노래를 넣고",
-    "words": "가사를 다시 다듬고",
-    "lyrics": "가사를 다듬고",
-    "finish": "가사를 다듬고 mp3를 만들고",
-    "run": "노래를 넣고 다듬고",
-    "export": "mp3를 내보내고",
+    "노래 추가": "노래를 추가하고",
+    "수정": "mp3를 다시 만들고",
+    "원래대로": "가사를 되돌리고",
+    "다운로드": "mp3를 다운로드하고",
 }
+log = logging.getLogger("ptah.app")
+STARTED = time.monotonic()
+
+
+def why(reason: str) -> None:
+    """창이 닫히는 까닭을 남긴다. 켠 뒤 몇 초인지 함께 적는다."""
+    log.warning("창 닫힘: %s (켠 뒤 %.1f초)", reason, time.monotonic() - STARTED)
+    for handler in logging.getLogger("ptah").handlers:
+        handler.flush()
 
 
 def _lock() -> int | None:
@@ -71,7 +85,9 @@ class Window:
     def __init__(self) -> None:
         self.view: webview.Window | None = None
         self.job = lambda: None  # 서버를 만든 뒤 app.state.job으로 바꾼다
+        self.stop = threading.Event()  # 서버를 만든 뒤 app.state.stop으로 바꾼다
         self.closing = False
+        self.reason = ""
 
     def busy(self) -> str | None:
         """하던 일이 있으면 무엇을 하고 있는지."""
@@ -85,7 +101,7 @@ class Window:
         if when == "cancel":
             return
         if when == "now":
-            cli.STOP.set()
+            self.stop.set()
             gemma.stop_now()  # 다듬던 모델을 내리면 그 곡의 요청이 바로 끝난다
         threading.Thread(target=self._close_after, args=(when,), daemon=True).start()
 
@@ -94,6 +110,8 @@ class Window:
         while self.busy() and time.monotonic() < deadline:
             time.sleep(0.2)
         self.closing = True
+        self.reason = f"화면에서 고른 닫기({when})"
+        why(self.reason)
         if self.view is not None:
             self.view.destroy()
 
@@ -121,9 +139,14 @@ class Window:
 
     def on_closing(self) -> bool:
         """닫기를 눌렀을 때. 일하는 중이면 닫지 않고 화면에서 묻는다."""
-        if self.closing or self.busy() is None:
+        if self.closing:
             return True
         doing = self.busy()
+        if doing is None:
+            self.reason = "닫기 누름(빨간 단추, ⌘W, ⌘Q)"
+            why(self.reason)
+            return True
+        log.info("닫기 누름, 일하는 중이라 물음: %s", doing)
         said = json.dumps(doing, ensure_ascii=False)
         script = f"window.ptahAskClose && window.ptahAskClose({said})"
         view = self.view
@@ -139,7 +162,17 @@ def _serve(app: object, port: int) -> object:
 
     config = uvicorn.Config(app, host=HOST, port=port, log_level="warning")  # type: ignore[arg-type]
     server = uvicorn.Server(config)
-    threading.Thread(target=server.run, daemon=True).start()
+
+    def run() -> None:
+        try:
+            server.run()
+        except BaseException:
+            log.exception("화면 서버가 멈춤")
+            raise
+        if not server.should_exit:
+            log.error("화면 서버가 저절로 멈춤")
+
+    threading.Thread(target=run, daemon=True).start()
     deadline = time.monotonic() + 30
     while not server.started:
         if time.monotonic() > deadline:
@@ -168,20 +201,51 @@ def _keep_log() -> Path:
     return file
 
 
+def _watch_exits(folder: Path) -> None:
+    """닫히는 까닭을 놓치지 않는다. 신호, 잡지 못한 예외, 비정상 종료를 남긴다."""
+    crash = (folder / "crash.log").open("a", encoding="utf-8")  # noqa: SIM115
+    faulthandler.enable(crash)  # 파이썬이 죽을 때의 스택
+
+    def on_signal(number: int, _frame: object) -> None:
+        why(f"신호 {signal.Signals(number).name}")
+        os._exit(128 + number)
+
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, on_signal)
+
+    def on_thread_error(args: threading.ExceptHookArgs) -> None:
+        log.error(
+            "잡지 못한 예외(%s)",
+            args.thread.name if args.thread else "?",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),  # type: ignore[arg-type]
+        )
+
+    threading.excepthook = on_thread_error
+
+    def on_error(kind: type[BaseException], value: BaseException, tb: object) -> None:
+        log.error("잡지 못한 예외", exc_info=(kind, value, tb))  # type: ignore[arg-type]
+        why(f"예외 {kind.__name__}")
+
+    sys.excepthook = on_error
+
+
 def main(port: int = PORT) -> int:
     """앱을 켠다. 창을 닫으면 돌아온다."""
     import webview
 
     started = time.monotonic()
-    _keep_log()
+    logs = _keep_log()
+    _watch_exits(logs.parent)
     lock = _lock()
     if lock is None:
+        log.info("이미 켜져 있어 그 창을 앞으로 가져옴")
         _ask_front(port)
         return 0
-    threading.Thread(target=_cleanup, daemon=True).start()
+    log.info("켬")
     window_side = Window()
-    app = create_app(port, window_side)
+    app = create_app(open_real, port, window_side)
     window_side.job = app.state.job
+    window_side.stop = app.state.stop
     server = _serve(app, port)
     view = webview.create_window(
         TITLE,
@@ -197,28 +261,19 @@ def main(port: int = PORT) -> int:
     view.events.closing += window_side.on_closing
     view.events.loaded += lambda: _say_ready(started)
     view.events.loaded += lambda: _take_drops(view, app.state.basket)
-    webview.start(private_mode=False)
+    # private_mode: 웹뷰가 캐시와 저장소를 디스크에 두지 않는다
+    webview.start(private_mode=True)
+    if not window_side.reason:
+        why("창이 까닭 없이 닫힘(웹뷰가 끝남)")
     server.should_exit = True  # type: ignore[attr-defined]
+    ctx = app.state.context()
+    if ctx is not None:
+        ctx.backups.stop()  # 밀린 백업이 있으면 지금 한다
     if window_side.busy():
         gemma.stop_now()
     os.close(lock)
     # 남은 일 실(thread)과 함께 프로세스를 끝낸다. 곡은 묶음마다 이미 저장했다
     os._exit(0)
-
-
-def _cleanup() -> None:
-    """아무 곡도 가리키지 않은 지 7일이 지난 파일을 지운다.
-
-    인터넷이 없으면 다음에 켤 때 한다.
-    """
-    import logging
-
-    try:
-        gone = cloud.connect().cleanup()
-    except cloud.CloudProblem as e:
-        logging.getLogger("ptah.app").info("파일 정리를 다음에 함: %s", e)
-        return
-    logging.getLogger("ptah.app").info("파일 정리: %s", gone)
 
 
 def _take_drops(view: webview.Window, basket: Basket) -> None:

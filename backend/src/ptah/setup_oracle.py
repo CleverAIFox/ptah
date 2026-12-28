@@ -379,7 +379,7 @@ def db_users_and_tables() -> list[str]:
         cur.execute(f"ALTER USER {OWNER} QUOTA UNLIMITED ON {TABLESPACE}")
         cur.execute(
             f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE TRIGGER,"
-            f" CREATE SEQUENCE TO {OWNER}"
+            f" CREATE SEQUENCE, CREATE PROCEDURE TO {OWNER}"
         )
         cur.execute(f"GRANT CREATE SESSION TO {APP_USER}")
     say("DB 사용자: 맞춤(ADMIN은 여기서만 씀)")

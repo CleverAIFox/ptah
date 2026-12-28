@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return app()
         if args.command == "serve":
-            from .api import PORT, serve
+            from .server import PORT, serve
 
             print(f"✓ 화면: http://127.0.0.1:{PORT}")
             serve()
