@@ -495,9 +495,11 @@ def test_change_sets(lib: Lib) -> None:
     cs = out.getvalue()[0]
     lib.cur.execute(
         "INSERT INTO track_change (change_set_id, track_id, title, artist, album_id,"
-        " duration_ms, source, lyrics, mp3_key, mp3_bytes, mp3_tags)"
+        " duration_ms, source, lyrics, mp3_key, mp3_bytes, mp3_ms, mp3_tags,"
+        " sound_sha256)"
         " SELECT :1, track_id, title, artist, album_id, duration_ms, source, lyrics,"
-        " mp3_key, mp3_bytes, mp3_tags FROM track WHERE track_id = :2",
+        " mp3_key, mp3_bytes, mp3_ms, mp3_tags, sound_sha256 FROM track"
+        " WHERE track_id = :2",
         [cs, t],
     )
     old = lib.scalar("SELECT album_id FROM track")

@@ -127,6 +127,17 @@ def migrate(
                 raise MigrationError(
                     f"마이그레이션 {m.version}이 실패했어요: {e}"
                 ) from e
+        # 트리거나 뷰는 틀려도 만들어지고 쓸 때에야 실패한다. 여기서 막는다
+        cur.execute(
+            "SELECT name, type, line, text FROM user_errors ORDER BY name, sequence"
+        )
+        if errors := cur.fetchall():
+            name, kind, line, text = errors[0]
+            owner.rollback()
+            raise MigrationError(
+                f"마이그레이션 {m.version}의 {kind} {name}에 오류가 있어요"
+                f"({line}줄: {text.strip()})"
+            )
         cur.execute(
             "INSERT INTO schema_migration (version, sha256) VALUES (:1, :2)",
             [m.version, m.sha256],

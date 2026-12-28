@@ -1,0 +1,567 @@
+"""오라클 자원을 만들거나 있는 것을 다시 쓴다(ADR-0013). 여러 번 돌려도 같다.
+
+    just ptah oracle-setup            # 만들고 확인한다
+    just ptah oracle-setup --check    # 만들지 않고 확인만 한다
+
+사용자의 브라우저 로그인(`oci session authenticate --profile-name ptah`)으로 돈다.
+값과 계정 식별자는 화면, 파일, 명령 인자에 남기지 않는다. 키체인에만 둔다.
+
+- 무료가 아닌 것은 만들지 않는다. 만든 뒤 다시 읽어 무료(Always Free)와 판(26ai)을 본다.
+- 앱 사용자는 이 버킷의 객체 읽기·쓰기·지우기, 이 DB의 상태 읽기와 시작만 한다.
+  막아야 할 일이 정말 막히는지 해 본다.
+- ADMIN은 DB 사용자를 만들 때 한 번만 쓴다. 표는 표 주인이 마이그레이션으로 만든다.
+- 예산 알림은 `--budget`일 때만 만든다.
+  무료인지 공식 문서에서 확인하지 못했다(확인 필요).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import time
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
+
+from . import db, keychain
+
+PROFILE = "ptah"
+REGION = "ap-tokyo-1"
+NAME = "ptah"
+DB_NAME = "ptah"  # 영문과 숫자만
+BUCKET = "ptah-mp3"
+APP = "ptah-app"
+TABLESPACE = "DATA"
+
+
+class SetupProblem(Exception):
+    """멈춰야 한다. 까닭을 그대로 보인다."""
+
+
+def say(text: str) -> None:
+    """진행을 짧게 보인다. 식별자는 보이지 않는다."""
+    print(text, flush=True)
+
+
+def _need(name: str) -> str:
+    value = keychain.read(name)
+    if not value:
+        raise SetupProblem(
+            f"키체인에 {name}이 없어요. python3 infra/new_secrets.py를 먼저 해 주세요"
+        )
+    return value
+
+
+def session() -> tuple[dict[str, Any], Any]:
+    """브라우저 로그인으로 만든 설정과 서명기."""
+    import oci
+
+    try:
+        config = oci.config.from_file(profile_name=PROFILE)
+    except oci.exceptions.ConfigFileNotFound, oci.exceptions.ProfileNotFound:
+        raise SetupProblem(
+            f"로그인이 없어요. oci session authenticate --region {REGION}"
+            f" --profile-name {PROFILE}"
+        ) from None
+    token = Path(config["security_token_file"]).expanduser().read_text().strip()
+    key = oci.signer.load_private_key_from_file(config["key_file"])
+    return config, oci.auth.signers.SecurityTokenSigner(token, key)
+
+
+def _wait(what: str, get: Callable[[], str], want: str, limit: int = 1800) -> None:
+    start = time.monotonic()
+    while (now := get()) != want:
+        if time.monotonic() - start > limit:
+            raise SetupProblem(f"{what}이 {want}가 되지 않았어요({now})")
+        time.sleep(10)
+
+
+def home_region(identity: Any, tenancy: str) -> None:
+    """홈 리전이 도쿄인지 본다. 아니면 멈춘다."""
+    regions = identity.list_region_subscriptions(tenancy).data
+    home = [r.region_name for r in regions if r.is_home_region]
+    if home != [REGION]:
+        raise SetupProblem("홈 리전이 도쿄가 아니에요. 여기서 멈춥니다")
+    say("홈 리전: 도쿄")
+
+
+def compartment(identity: Any, tenancy: str, check: bool) -> str:
+    """구획 ptah."""
+    import oci
+
+    found = [
+        c
+        for c in identity.list_compartments(tenancy, name=NAME).data
+        if c.lifecycle_state == "ACTIVE"
+    ]
+    if found:
+        say("구획: 있음")
+        return found[0].id
+    if check:
+        raise SetupProblem("구획이 없어요")
+    made = identity.create_compartment(
+        oci.identity.models.CreateCompartmentDetails(
+            compartment_id=tenancy, name=NAME, description="Ptah 보관함"
+        )
+    ).data
+    _wait(
+        "구획",
+        lambda: identity.get_compartment(made.id).data.lifecycle_state,
+        "ACTIVE",
+    )
+    say("구획: 만듦")
+    return made.id
+
+
+def database(client: Any, comp: str, check: bool) -> Any:
+    """Always Free Autonomous DB(Transaction Processing, 26ai)."""
+    import oci
+
+    found = [
+        d
+        for d in client.list_autonomous_databases(comp, display_name=NAME).data
+        if d.lifecycle_state not in ("TERMINATED", "TERMINATING")
+    ]
+    if not found:
+        if check:
+            raise SetupProblem("DB가 없어요")
+        versions = [
+            v.version
+            for v in client.list_autonomous_db_versions(comp, db_workload="OLTP").data
+            if v.is_free_tier_enabled and str(v.version).startswith("26")
+        ]
+        if not versions:
+            raise SetupProblem("무료로 만들 수 있는 26ai 판이 없어요. 여기서 멈춥니다")
+        made = client.create_autonomous_database(
+            oci.database.models.CreateAutonomousDatabaseDetails(
+                compartment_id=comp,
+                display_name=NAME,
+                db_name=DB_NAME,
+                db_workload="OLTP",
+                is_free_tier=True,
+                db_version=versions[0],
+                admin_password=_need("ptah-db-admin-password"),
+                is_mtls_connection_required=True,
+                license_model="LICENSE_INCLUDED",
+            )
+        ).data
+        say("DB: 만드는 중(몇 분 걸려요)")
+        _wait(
+            "DB",
+            lambda: client.get_autonomous_database(made.id).data.lifecycle_state,
+            "AVAILABLE",
+        )
+        found = [made]
+    d = client.get_autonomous_database(found[0].id).data  # 다시 읽어 본다
+    if not d.is_free_tier:
+        raise SetupProblem("DB가 무료(Always Free)가 아니에요. 여기서 멈춥니다")
+    if not str(d.db_version).startswith("26"):
+        raise SetupProblem(f"DB 판이 26ai가 아니에요({d.db_version})")
+    if d.db_workload != "OLTP":
+        raise SetupProblem("DB가 Transaction Processing이 아니에요")
+    say(f"DB: 무료, {d.db_version}, {d.lifecycle_state}")
+    return d
+
+
+def bucket(client: Any, namespace: str, comp: str, check: bool) -> None:
+    """비공개 Standard 버킷 하나."""
+    import oci
+
+    try:
+        b = client.get_bucket(namespace, BUCKET).data
+        say("버킷: 있음")
+    except oci.exceptions.ServiceError as e:
+        if e.status != 404 or check:
+            raise
+        b = client.create_bucket(
+            namespace,
+            oci.object_storage.models.CreateBucketDetails(
+                name=BUCKET,
+                compartment_id=comp,
+                public_access_type="NoPublicAccess",
+                storage_tier="Standard",
+                versioning="Disabled",
+                object_events_enabled=False,
+            ),
+        ).data
+        say("버킷: 만듦")
+    if b.public_access_type != "NoPublicAccess":
+        raise SetupProblem("버킷이 비공개가 아니에요")
+    if b.storage_tier != "Standard":
+        raise SetupProblem("버킷이 Standard가 아니에요")
+
+
+def _policy_lines(comp_name: str) -> list[str]:
+    """권한 하나에 문장 하나. 조건을 겹쳐 쓰지 않는다."""
+    group = APP
+    objects = [
+        f"Allow group {group} to manage objects in compartment {comp_name}"
+        f" where all {{target.bucket.name = '{BUCKET}', request.permission = '{p}'}}"
+        for p in (
+            "OBJECT_INSPECT",
+            "OBJECT_READ",
+            "OBJECT_CREATE",
+            "OBJECT_OVERWRITE",
+            "OBJECT_DELETE",
+        )
+    ]
+    return [
+        *objects,
+        f"Allow group {group} to use autonomous-databases in compartment {comp_name}"
+        " where any {request.operation = 'GetAutonomousDatabase',"
+        " request.operation = 'StartAutonomousDatabase'}",
+    ]
+
+
+def app_user(identity: Any, tenancy: str, check: bool) -> tuple[str, str]:
+    """앱 사용자와 그룹, 정책, API 열쇠. (사용자 OCID, 열쇠 지문)."""
+    import oci
+    from cryptography.hazmat.primitives import serialization
+
+    models = oci.identity.models
+    users = [u for u in identity.list_users(tenancy, name=APP).data]
+    if users:
+        user = users[0]
+    elif check:
+        raise SetupProblem("앱 사용자가 없어요")
+    else:
+        user = identity.create_user(
+            models.CreateUserDetails(
+                compartment_id=tenancy, name=APP, description="Ptah 앱(최소 권한)"
+            )
+        ).data
+    # 콘솔 비밀번호, 인증 토큰 등은 끈다. API 열쇠만 쓴다
+    identity.update_user_capabilities(
+        user.id,
+        models.UpdateUserCapabilitiesDetails(
+            can_use_console_password=False,
+            can_use_api_keys=True,
+            can_use_auth_tokens=False,
+            can_use_smtp_credentials=False,
+            can_use_customer_secret_keys=False,
+            can_use_o_auth2_client_credentials=False,
+            can_use_db_credentials=False,
+        ),
+    )
+    groups = identity.list_groups(tenancy, name=APP).data
+    group = (
+        groups[0]
+        if groups
+        else identity.create_group(
+            models.CreateGroupDetails(
+                compartment_id=tenancy, name=APP, description="Ptah 앱"
+            )
+        ).data
+    )
+    members = identity.list_user_group_memberships(
+        tenancy, user_id=user.id, group_id=group.id
+    ).data
+    if not members:
+        identity.add_user_to_group(
+            models.AddUserToGroupDetails(user_id=user.id, group_id=group.id)
+        )
+    lines = _policy_lines(NAME)
+    policies = identity.list_policies(tenancy, name=APP).data
+    if policies:
+        if sorted(policies[0].statements) != sorted(lines):
+            identity.update_policy(
+                policies[0].id, models.UpdatePolicyDetails(statements=lines)
+            )
+    else:
+        identity.create_policy(
+            models.CreatePolicyDetails(
+                compartment_id=tenancy,
+                name=APP,
+                description="Ptah 앱: 버킷 객체, DB 상태 읽기와 시작만",
+                statements=lines,
+            )
+        )
+    pem = base64.b64decode(_need("ptah-oci-api-key"))
+    key = serialization.load_pem_private_key(pem, password=None)
+    public = (
+        key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    der = key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    fingerprint = ":".join(
+        f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest()
+    )
+    keys = identity.list_api_keys(user.id).data
+    if fingerprint not in [k.fingerprint for k in keys]:
+        identity.upload_api_key(user.id, models.CreateApiKeyDetails(key=public))
+    for old in keys:  # 재발급한 뒤 남은 옛 열쇠
+        if old.fingerprint != fingerprint:
+            identity.delete_api_key(user.id, old.fingerprint)
+    say("앱 사용자, 그룹, 정책, 열쇠: 맞춤")
+    return user.id, fingerprint
+
+
+def wallet(client: Any, db_id: str) -> None:
+    """DB의 mTLS 지갑을 받아 키체인에 둔다. 지갑 비밀번호는 새로 만든다."""
+    import oci
+
+    from .oracle import WALLET_NAME, WALLET_PASSWORD_NAME
+
+    password = keychain.read(WALLET_PASSWORD_NAME)
+    if not password:
+        import secrets
+        import string
+
+        alphabet = string.ascii_letters + string.digits
+        while True:
+            password = "".join(secrets.choice(alphabet) for _ in range(24))
+            if (
+                any(c.isupper() for c in password)
+                and any(c.islower() for c in password)
+                and any(c.isdigit() for c in password)
+            ):
+                break
+        keychain.write(WALLET_PASSWORD_NAME, password)
+    data = client.generate_autonomous_database_wallet(
+        db_id,
+        oci.database.models.GenerateAutonomousDatabaseWalletDetails(
+            password=password, generate_type="SINGLE"
+        ),
+    ).data.content
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = set(z.namelist())
+    if not {"ewallet.pem", "tnsnames.ora"} <= names:
+        raise SetupProblem("지갑에 ewallet.pem이나 tnsnames.ora가 없어요")
+    keychain.write(WALLET_NAME, base64.b64encode(data).decode())
+    say("지갑: 키체인에 둠")
+
+
+def _connect(user: str, password: str, wallet_zip: bytes, wallet_pw: str) -> Any:
+    import oracledb
+
+    with tempfile.TemporaryDirectory(prefix="ptah-wallet-") as folder:
+        with zipfile.ZipFile(io.BytesIO(wallet_zip)) as z:
+            for name in ("ewallet.pem", "tnsnames.ora"):
+                target = Path(folder) / name
+                target.write_bytes(z.read(name))
+                target.chmod(0o600)
+        return oracledb.connect(
+            user=user,
+            password=password,
+            dsn=f"{DB_NAME}_tp",
+            config_dir=folder,
+            wallet_location=folder,
+            wallet_password=wallet_pw,
+        )
+
+
+def db_users_and_tables() -> list[str]:
+    """ADMIN으로 표 주인과 앱 사용자를 만들고, 표 주인으로 마이그레이션한다."""
+    from .oracle import APP_USER, OWNER, WALLET_NAME, WALLET_PASSWORD_NAME
+
+    wallet_zip = base64.b64decode(_need(WALLET_NAME))
+    wallet_pw = _need(WALLET_PASSWORD_NAME)
+    owner_pw = _need("ptah-db-owner-password")
+    app_pw = _need("ptah-db-app-password")
+    admin = _connect("ADMIN", _need("ptah-db-admin-password"), wallet_zip, wallet_pw)
+    with admin:
+        cur = admin.cursor()
+        for user, password in ((OWNER, owner_pw), (APP_USER, app_pw)):
+            cur.execute("SELECT COUNT(*) FROM dba_users WHERE username = :u", u=user)
+            verb = "ALTER" if cur.fetchone()[0] else "CREATE"
+            cur.execute(f'{verb} USER {user} IDENTIFIED BY "{password}"')
+        cur.execute(f"ALTER USER {OWNER} QUOTA UNLIMITED ON {TABLESPACE}")
+        cur.execute(
+            f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE TRIGGER,"
+            f" CREATE SEQUENCE TO {OWNER}"
+        )
+        cur.execute(f"GRANT CREATE SESSION TO {APP_USER}")
+    say("DB 사용자: 맞춤(ADMIN은 여기서만 씀)")
+    owner = _connect(OWNER, owner_pw, wallet_zip, wallet_pw)
+    with owner:
+        done = db.migrate(owner, APP_USER)
+    say(f"마이그레이션: {', '.join(done) if done else '새로 할 것 없음'}")
+    app = _connect(APP_USER, app_pw, wallet_zip, wallet_pw)
+    with app:
+        cur = app.cursor()
+        try:
+            cur.execute("CREATE TABLE ptah_deny_test (x NUMBER)")
+        except Exception:  # noqa: BLE001 - 막혀야 맞다
+            say("앱의 DDL: 막힘(맞음)")
+        else:
+            cur.execute("DROP TABLE ptah_deny_test")
+            raise SetupProblem("앱 사용자가 표를 만들 수 있어요. 여기서 멈춥니다")
+    return done
+
+
+def save_config(config: dict[str, Any]) -> None:
+    """앱이 쓸 계정 식별자를 키체인에 둔다(JSON을 base64로)."""
+    from .objects import CONFIG_NAME
+
+    raw = json.dumps(config, sort_keys=True).encode()
+    keychain.write(CONFIG_NAME, base64.b64encode(raw).decode())
+    say("앱 설정: 키체인에 둠")
+
+
+def denied(fn: Callable[[], object]) -> bool:
+    """막혔으면 참."""
+    import oci
+
+    try:
+        fn()
+    except oci.exceptions.ServiceError as e:
+        return e.status in (401, 403, 404)
+    return False
+
+
+def check_app(config: dict[str, Any]) -> None:
+    """앱 사용자로 되는 일과 막힐 일을 해 본다. 정책이 퍼지기까지 몇 분 기다린다."""
+    import oci
+
+    from .objects import OciObjects, oci_config
+
+    full = oci_config()
+    sdk = {
+        k: full[k] for k in ("user", "tenancy", "fingerprint", "region", "key_content")
+    }
+    storage = oci.object_storage.ObjectStorageClient(sdk)
+    database_ = oci.database.DatabaseClient(sdk)
+    identity = oci.identity.IdentityClient(sdk)
+    data = b"ptah-permission-check"
+    key = hashlib.sha256(data).hexdigest()
+    start = time.monotonic()
+    while True:
+        try:
+            objects = OciObjects(full)
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(data)
+                f.flush()
+                objects.put(key, Path(f.name))
+            assert objects.get(key) == data
+            r = objects.ranged(key, 2, 5)
+            assert (r.status, b"".join(r.body)) == (206, data[2:6])
+            objects.delete([key])
+            state = database_.get_autonomous_database(config["db_id"]).data
+            break
+        except Exception:
+            if time.monotonic() - start > 600:
+                raise
+            say("정책이 퍼지기를 기다리는 중")
+            time.sleep(30)
+    say("앱이 할 일: 객체 올리기·받기·범위·지우기, DB 상태 읽기 됨")
+    models = oci.database.models
+    must_fail = {
+        "버킷 목록": lambda: storage.list_buckets(
+            config["namespace"], config["compartment"]
+        ),
+        "버킷 만들기": lambda: storage.create_bucket(
+            config["namespace"],
+            oci.object_storage.models.CreateBucketDetails(
+                name="ptah-deny-test", compartment_id=config["compartment"]
+            ),
+        ),
+        "DB 바꾸기": lambda: database_.update_autonomous_database(
+            config["db_id"],
+            models.UpdateAutonomousDatabaseDetails(display_name=state.display_name),
+        ),
+        # 시작과 같은 권한(UPDATE)이다. request.operation이 시작만 열어 두는지 본다
+        "DB 멈추기": lambda: database_.stop_autonomous_database(config["db_id"]),
+        "사용자 목록": lambda: identity.list_users(config["tenancy"]),
+    }
+    leaked = [name for name, fn in must_fail.items() if not denied(fn)]
+    if leaked:
+        raise SetupProblem(
+            f"앱 사용자에게 막혀야 할 일이 열려 있어요: {', '.join(leaked)}"
+        )
+    say(f"앱에 막힌 일: {', '.join(must_fail)} 모두 막힘(맞음)")
+
+
+def budget(budget_client: Any, tenancy: str, comp: str) -> None:
+    """실제 지출이 0을 넘으면 알린다. 받는 주소는 사용자가 직접 친다."""
+    import oci
+
+    models = oci.budget.models
+    found = [
+        b
+        for b in budget_client.list_budgets(tenancy, target_type="COMPARTMENT").data
+        if b.display_name == NAME
+    ]
+    if found:
+        say("예산 알림: 있음")
+        return
+    made = budget_client.create_budget(
+        models.CreateBudgetDetails(
+            compartment_id=tenancy,
+            target_type="COMPARTMENT",
+            targets=[comp],
+            amount=1,
+            reset_period="MONTHLY",
+            display_name=NAME,
+            description="Ptah: 무료를 넘으면 알린다",
+        )
+    ).data
+    to = input("알림 받을 메일 주소(화면에만 보이고 저장소에 남지 않음): ").strip()
+    budget_client.create_alert_rule(
+        made.id,
+        models.CreateAlertRuleDetails(
+            display_name="spend-over-zero",
+            type="ACTUAL",
+            threshold_type="ABSOLUTE",
+            threshold=0.01,
+            recipients=to,
+            message="Ptah 구획에서 실제 지출이 생겼습니다.",
+        ),
+    )
+    say("예산 알림: 만듦")
+
+
+def main(argv: list[str]) -> int:
+    """만들고 확인한다."""
+    import oci
+
+    check = "--check" in argv
+    try:
+        config, signer = session()
+        tenancy = config["tenancy"]
+        identity = oci.identity.IdentityClient(config, signer=signer)
+        home_region(identity, tenancy)
+        comp = compartment(identity, tenancy, check)
+        database_client = oci.database.DatabaseClient(config, signer=signer)
+        d = database(database_client, comp, check)
+        storage = oci.object_storage.ObjectStorageClient(config, signer=signer)
+        namespace = str(cast(Any, storage.get_namespace()).data)
+        bucket(storage, namespace, comp, check)
+        user, fingerprint = app_user(identity, tenancy, check)
+        app_config = {
+            "user": user,
+            "tenancy": tenancy,
+            "fingerprint": fingerprint,
+            "region": REGION,
+            "namespace": namespace,
+            "bucket": BUCKET,
+            "compartment": comp,
+            "db_id": d.id,
+            "dsn": f"{DB_NAME}_tp",
+        }
+        save_config(app_config)
+        if not check:
+            wallet(database_client, d.id)
+        db_users_and_tables()
+        check_app(app_config)
+        if "--budget" in argv:
+            budget(oci.budget.BudgetClient(config, signer=signer), tenancy, comp)
+    except SetupProblem as e:
+        say(f"멈춤: {e}")
+        return 1
+    say("끝")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

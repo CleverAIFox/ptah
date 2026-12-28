@@ -110,7 +110,7 @@ erDiagram
 | | `kind` | `VARCHAR2(10)` | 아님 | `수정`, `삭제` |
 | | `changed_at`, `undone_at` | `TIMESTAMP(6)` | 앞은 아님 | `undone_at >= changed_at` |
 | `track_change` | `change_set_id`, `track_id` | `NUMBER(10)` | 아님 | PK(둘), 둘 다 FK(ON DELETE CASCADE), 곡 쪽 인덱스 |
-| | `title`, `artist`, `album_id`, `duration_ms`, `source`, `lyrics`, `verified_at` | `track`과 같음 | `track`과 같음 | 바뀌기 전 값. `album_id`는 FK |
+| | `title`, `artist`, `album_id`, `duration_ms`, `source`, `lyrics_raw`, `lyrics`, `lyrics_made`, `verified_at`, `mp3_key`, `mp3_bytes`, `mp3_ms`, `mp3_tags`, `sound_sha256` | `track`과 같음 | `track`과 같음 | 바뀌기 전 값. `album_id`는 FK. 되돌리면 이 값과 옛 mp3로 돌아가므로 mp3를 다시 만들지 않는다 |
 | | `mp3_key`, `mp3_bytes`, `mp3_tags` | `track`과 같음 | 아님 | 바뀌기 전 완성 mp3. 되돌리면 이 파일로 돌아간다 |
 
 ### 오라클에서 틀리기 쉬운 것
@@ -130,7 +130,7 @@ erDiagram
 
 ### 도장과 때
 
-- 표기(곡명, 가수, 앨범, 길이, 출처)가 바뀌면 `verified_at`을 비운다. 어느 길로 고쳐도 빠지지 않게 행 트리거(BEFORE UPDATE)가 한다.
+- 표기(곡명, 가수, 앨범, 길이, 출처)가 바뀌면 `verified_at`을 비운다. 어느 길로 고쳐도 빠지지 않게 행 트리거(BEFORE UPDATE)가 한다. 같은 문장이 `verified_at`도 다른 값으로 적으면 그 값을 둔다. 되돌리기가 옛 표기와 옛 도장을 함께 돌려놓는 길이다.
 - `updated_at`은 행 트리거가 적는다. 때는 모두 UTC다.
 
 ### 계정과 마이그레이션

@@ -384,6 +384,11 @@ def main(argv: list[str] | None = None) -> int:
     stamp.add_argument("track_ids", type=int, nargs="+", metavar="번호")
     sub.add_parser("serve", help="화면을 연다(127.0.0.1에서만)")
     sub.add_parser("app", help="맥 앱 창으로 연다. 창을 닫으면 모두 꺼진다")
+    setup = sub.add_parser(
+        "oracle-setup", help="오라클 자원을 만들거나 확인한다(브라우저 로그인으로)"
+    )
+    setup.add_argument("--check", action="store_true", help="만들지 않고 확인만")
+    setup.add_argument("--budget", action="store_true", help="예산 알림도 만든다")
     args = ap.parse_args(argv)
     try:
         if args.command == "app":
@@ -398,6 +403,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "up":
             return _up()
+        if args.command == "oracle-setup":
+            from .setup_oracle import main as setup_main
+
+            flags = [
+                f
+                for f, on in (("--check", args.check), ("--budget", args.budget))
+                if on
+            ]
+            return setup_main(flags)
         if args.command in _CHANGES_SONGS and (args.command != "add" or args.write):
             with one_at_a_time(f"명령줄의 {args.command}"):
                 return _changing(args)
