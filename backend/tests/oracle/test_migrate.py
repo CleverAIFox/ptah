@@ -65,3 +65,21 @@ def test_app_cannot_change_schema(ora: oracledb.Connection, sql: str) -> None:
 
 def test_app_can_read_migrations(ora: oracledb.Connection) -> None:
     assert db.applied(ora, "PTAH_OWNER_T")
+
+
+def test_broken_trigger_stops(
+    oracle_owner: oracledb.Connection, tmp_path: Path
+) -> None:
+    """틀린 트리거는 만들어지기는 하지만, 마이그레이션이 그 자리에서 멈춘다."""
+    folder = tmp_path / "m"
+    shutil.copytree(db.MIGRATIONS, folder)
+    (folder / "9999_broken.sql").write_text(
+        "CREATE OR REPLACE TRIGGER broken_t BEFORE UPDATE ON lyrics_keep FOR EACH ROW\n"
+        "BEGIN\n  :NEW.word := DECODE(:NEW.word, 'a', 'b', 'c');\nEND;\n/\n"
+    )
+    try:
+        with pytest.raises(db.MigrationError, match="BROKEN_T"):
+            db.migrate(oracle_owner, APP, folder)
+        assert "9999" not in db.applied(oracle_owner, "PTAH_OWNER_T")
+    finally:
+        oracle_owner.cursor().execute("DROP TRIGGER broken_t")

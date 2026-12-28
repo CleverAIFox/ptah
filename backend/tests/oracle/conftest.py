@@ -78,14 +78,27 @@ def oracle_owner() -> Iterator[oracledb.Connection]:
     system.close()
 
 
+@pytest.fixture(scope="session")
+def app_pool(oracle_owner: oracledb.Connection) -> Iterator[oracledb.ConnectionPool]:
+    """앱 사용자의 연결 풀. 앱처럼 연결을 다시 쓴다.
+
+    매번 새로 붙으면 CI의 컨테이너 리스너가 거부한다(ORA-12516).
+    """
+    pool = oracledb.create_pool(user=APP, password=PASSWORD, dsn=DSN, min=0, max=4)
+    yield pool
+    pool.close(force=True)
+
+
 @pytest.fixture
-def ora(oracle_owner: oracledb.Connection) -> Iterator[oracledb.Connection]:
-    """비운 표에 앱 사용자로 붙은 연결."""
+def ora(
+    oracle_owner: oracledb.Connection, app_pool: oracledb.ConnectionPool
+) -> Iterator[oracledb.Connection]:
+    """비운 표에 앱 사용자로 붙은 연결(풀에서)."""
     cur = oracle_owner.cursor()
     for table in CLEAR:
         cur.execute(f"DELETE FROM {table}")
     oracle_owner.commit()
-    app = oracledb.connect(user=APP, password=PASSWORD, dsn=DSN)
+    app = app_pool.acquire()
     app.cursor().execute(f"ALTER SESSION SET CURRENT_SCHEMA = {OWNER}")
     yield app
     app.rollback()

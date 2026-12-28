@@ -153,7 +153,7 @@ CREATE TABLE change_set (
 )
 /
 
--- 그 수정에서 한 곡의 바뀌기 전 값
+-- 그 수정에서 한 곡의 바뀌기 전 값. 되돌리면 이 값과 옛 mp3로 그대로 돌아간다
 CREATE TABLE track_change (
   change_set_id NUMBER(10) NOT NULL CONSTRAINT track_change_set_fk REFERENCES change_set ON DELETE CASCADE,
   track_id      NUMBER(10) NOT NULL CONSTRAINT track_change_track_fk REFERENCES track ON DELETE CASCADE,
@@ -162,11 +162,15 @@ CREATE TABLE track_change (
   album_id      NUMBER(10) NOT NULL CONSTRAINT track_change_album_fk REFERENCES album,
   duration_ms   NUMBER(10) NOT NULL,
   source        VARCHAR2(10) NOT NULL,
+  lyrics_raw    CLOB,
   lyrics        CLOB,
+  lyrics_made   VARCHAR2(400),
   verified_at   TIMESTAMP(6),
   mp3_key       CHAR(64) NOT NULL,
   mp3_bytes     NUMBER(12) NOT NULL,
+  mp3_ms        NUMBER(10) NOT NULL,
   mp3_tags      CHAR(64) NOT NULL,
+  sound_sha256  CHAR(64) NOT NULL,
   CONSTRAINT track_change_pk PRIMARY KEY (change_set_id, track_id)
 )
 /
@@ -219,8 +223,11 @@ END;
 CREATE OR REPLACE TRIGGER track_touch BEFORE UPDATE ON track FOR EACH ROW
 BEGIN
   :NEW.updated_at := SYS_EXTRACT_UTC(SYSTIMESTAMP);
-  IF :NEW.title <> :OLD.title OR :NEW.artist <> :OLD.artist OR :NEW.album_id <> :OLD.album_id
-     OR :NEW.duration_ms <> :OLD.duration_ms OR :NEW.source <> :OLD.source THEN
+  -- 같은 문장에서 도장을 따로 적으면(되돌리기가 옛 값과 옛 도장을 함께 돌려놓을 때) 그 값을 둔다
+  IF (:NEW.title <> :OLD.title OR :NEW.artist <> :OLD.artist OR :NEW.album_id <> :OLD.album_id
+      OR :NEW.duration_ms <> :OLD.duration_ms OR :NEW.source <> :OLD.source)
+     AND (:NEW.verified_at = :OLD.verified_at
+          OR (:NEW.verified_at IS NULL AND :OLD.verified_at IS NULL)) THEN
     :NEW.verified_at := NULL;
   END IF;
 END;

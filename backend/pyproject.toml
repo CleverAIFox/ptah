@@ -8,6 +8,7 @@ dependencies = [
     "huggingface-hub>=2.8",
     "kiwipiepy>=0.26",
     "mutagen>=1.47",
+    "oci>=2.150",
     "oracledb>=3",
     "pywebview>=6.2.1",
     "uvicorn>=0.58.0",
