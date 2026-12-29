@@ -32,6 +32,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      # 인코더 이름표 시험이 지어낸 소리를 인코딩한다(ADR-0014). 시험에만 쓰고 앱에는 넣지 않는다
+      - name: 시험 도구
+        run: brew install ffmpeg lame
       - name: 시험
         working-directory: backend
         run: |
