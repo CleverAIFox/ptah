@@ -257,3 +257,6 @@ def test_built_screen_is_served_once(tmp_path, monkeypatch):
     assert "화면" in client.get("/review").text
     mounts = [getattr(r, "path", "") for r in made.routes]
     assert mounts.count("/assets") == 1 and mounts.count("/{path:path}") == 1
+    (tmp_path.parent / "secret.txt").write_text("밖", encoding="utf-8")
+    for outside in ("../secret.txt", "..%2fsecret.txt", "%2e%2e/secret.txt"):
+        assert "화면" in client.get(f"/{outside}").text  # 화면 폴더 밖은 주지 않는다

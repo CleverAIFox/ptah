@@ -1085,12 +1085,13 @@ def create_app(
     if SCREEN.is_dir():
         app.mount("/assets", StaticFiles(directory=SCREEN / "assets"), "assets")
 
+        # 화면 폴더의 파일을 켤 때 한 번 센다. 주소로 받은 글자로 경로를 만들지 않는다
+        files = (f for f in SCREEN.rglob("*") if f.is_file())
+        served = {f.relative_to(SCREEN).as_posix(): f for f in files}
+
         @app.get("/{path:path}")
         def screen(path: str) -> FileResponse:
-            target = (SCREEN / path).resolve()
-            if path and target.is_file() and SCREEN.resolve() in target.parents:
-                return FileResponse(target)
-            return FileResponse(SCREEN / "index.html")
+            return FileResponse(served.get(path) or SCREEN / "index.html")
 
     reopen()  # 맨 끝에서 연다. 여는 줄이 위의 일들을 부를 수 있다
     return app
