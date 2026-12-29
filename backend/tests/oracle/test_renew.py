@@ -51,7 +51,12 @@ def encoded(path: Path, how: str, hz: int = 48000) -> Path:
 
 
 def old_song(
-    objects: DirObjects, folder: Path, title: str, how: str, hz: int = 48000
+    objects: DirObjects,
+    folder: Path,
+    title: str,
+    how: str,
+    hz: int = 48000,
+    longer_ms: int = 0,
 ) -> NewSong:
     """1.0.0-rc.3까지의 완성본: 이름표를 그대로 두고, 지문은 옛 셈, 태그 지문은 1판."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -69,8 +74,9 @@ def old_song(
         finish.MP3_VERSION = version
     m = Mp3(key, size, ms, old_tags, mp3.sound(out, label_zeroed=False))
     out.unlink()
+    listed = ms - longer_ms  # 적은 길이. mp3가 이만큼 길다
     return NewSong(
-        title, "갑", "앨범", JPEG, "image/jpeg", ms, "애플", "가사", "가사", "판", m
+        title, "갑", "앨범", JPEG, "image/jpeg", listed, "애플", "가사", "가사", "판", m
     )
 
 
@@ -161,3 +167,28 @@ def test_renew_stops_when_the_file_does_not_match_the_db(
     with pytest.raises(renew.RenewProblem, match="DB의 지문과 달라요"):
         renew.run(lib, objects, bucket, where)
     assert lib.song(t)["mp3_key"] == row["mp3_key"]  # type: ignore[index]
+
+
+def test_renew_holds_a_song_that_would_break_the_length_rule(
+    lib: Library, tmp_path: Path
+) -> None:
+    objects = DirObjects(tmp_path / "objects")
+    bucket = backup.DirBucket(tmp_path / "hf")
+    where = edits.Where(tmp_path / "j", tmp_path / "w", lambda _s: None)
+    src = tmp_path / "src"
+    ids = lib.add(
+        [
+            old_song(objects, src, "가", "lame", 44100, longer_ms=990),  # 맞추면 넘는다
+            old_song(objects, src, "나", "lame", 44100),
+        ]
+    )
+    before = {r["track_id"]: r for r in lib.songs()}
+
+    got = renew.run(lib, objects, bucket, where)
+
+    assert (got.made, got.resampled, got.held) == (1, 1, 1)
+    rows = {r["track_id"]: r for r in lib.songs()}
+    assert rows[ids[0]]["mp3_key"] == before[ids[0]]["mp3_key"]  # 보류: 그대로
+    assert before[ids[0]]["mp3_key"] in objects.list()
+    assert rows[ids[1]]["mp3_key"] != before[ids[1]]["mp3_key"]
+    assert jobs.unfinished(renew.KIND, where.jobs_dir) == []

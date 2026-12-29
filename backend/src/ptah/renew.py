@@ -9,7 +9,8 @@
 
 48kHz가 아닌 곡은 48kHz로 맞춘 뒤 완성본을 만든다(`resample`). 소리 지문은 맞춘 뒤의
 소리로 새로 셈한다. 48kHz인 곡은 소리를 바꾸지 않는다. 도구의 판이 바뀌었고 아직
-저장하기 전이면 만들기부터 다시 한다.
+저장하기 전이면 만들기부터 다시 한다. 맞추면 길이가 늘어 적은 길이와 1초 넘게 달라지는
+곡은 보류한다(그대로 두고 `held`로 센다. 사용자 지시 2026-12-29).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any
 
 from . import archive, backup, batch, edits, jobs, mp3, resample, space
 from .finish import fingerprint
-from .ingest import mp3_seconds
+from .ingest import LENGTH_LIMIT_SEC, mp3_seconds
 from .library import Change, Library, Mp3, Refused
 from .objects import Objects, sha256_file
 
@@ -40,6 +41,7 @@ class Renewed:
     made: int = 0  # 다시 만든 곡
     resampled: int = 0  # 그 가운데 48kHz로 맞춘 곡
     unchanged_files: int = 0  # 다시 만들었어도 파일이 그대로인 곡(같은 이름)
+    held: int = 0  # 48kHz로 맞추면 1초 규칙을 넘어 그대로 둔 곡
     same: int = 0  # 이미 지금 규칙인 곡
     labels: dict[str, int] = field(
         default_factory=dict
@@ -139,6 +141,7 @@ def _result(record: dict[str, Any]) -> Renewed:
         made=len(record.get("made", {})),
         resampled=int(record.get("resampled", 0)),
         unchanged_files=int(record.get("unchanged_files", 0)),
+        held=int(record.get("held", 0)),
         same=int(record.get("same", 0)),
         labels=dict(record.get("labels", {})),
         low=dict(record.get("low", {})),
@@ -158,7 +161,7 @@ def _make_all(
     made: dict[str, dict[str, Any]] = {}
     labels: Counter[str] = Counter()
     low: Counter[str] = Counter()
-    same = resampled = 0
+    same = resampled = held = 0
     for n, short in enumerate(rows, 1):
         progress("만들기", n - 1, len(rows))
         row = lib.song(int(short["track_id"]))
@@ -188,6 +191,11 @@ def _make_all(
                 low[note] += 1
             try:
                 base = resample.prepared(source, work.folder)  # 48kHz면 그대로
+                gap = abs(round(mp3_seconds(base) * 1000) - int(row["duration_ms"]))
+                if base != source and gap >= LENGTH_LIMIT_SEC * 1000:
+                    held += 1  # 맞추면 1초 규칙을 넘는다: 이 곡은 보류한다
+                    base.unlink(missing_ok=True)
+                    continue
                 resampled += base != source
                 mp3.make(base, target, tags)  # 이름표와 CRC 11바이트 말고는 같다
             except mp3.BadMp3 as e:  # NotConverted도 여기로 온다
@@ -214,6 +222,7 @@ def _make_all(
         "labels": labels,
         "low": low,
         "resampled": resampled,
+        "held": held,
         "converter": resample.CONVERTER_ID,
     }
     work.save(record)

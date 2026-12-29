@@ -118,6 +118,31 @@ def test_check_failure_saves_nothing(lib: Library, tmp_path: Path, box) -> None:
     assert list((tmp_path / "jobs").iterdir()) == []
 
 
+def test_converting_past_the_length_rule_stops_before_saving(
+    lib: Library,
+    tmp_path: Path,
+    box,  # noqa: ANN001
+) -> None:
+    from test_resample import song, written
+
+    from ptah import resample
+    from ptah.ingest import mp3_seconds
+
+    folder = box(
+        line="가곡/갑가수//가 앨범///0:31", mp3_name=None, text="가곡", art="가 앨범"
+    )
+    pick = written(folder / "갑가수-가곡.mp3", song(31.99), 44100)
+    assert mp3_seconds(pick) - 31 < 1  # 고를 때는 1초 규칙 안
+    probe = tmp_path.parent / f"{tmp_path.name}-probe"
+    probe.mkdir()
+    converted = resample.prepared(pick, probe)
+    assert mp3_seconds(converted) - 31 >= 1  # 맞추면 넘는다
+    with pytest.raises(batch.BatchProblem, match="48kHz로 맞추면") as e:
+        batch.run(plan(folder), tools(lib, tmp_path))
+    assert e.value.step == 3  # 저장(4단계) 전에 멈춘다
+    assert lib.songs() == [] and pick.exists()
+
+
 def test_upload_failure_cancels_the_batch(
     lib: Library, folder: Path, tmp_path: Path
 ) -> None:

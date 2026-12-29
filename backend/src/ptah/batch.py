@@ -372,6 +372,12 @@ def _finish_mp3(e: Song, text: str, folder: Path) -> tuple[Path, Path, str, mp3.
     target = folder / f"{e.key}.mp3"
     try:
         source = resample.prepared(Path(e.mp3), folder)  # 48kHz면 원본 그대로
+        ms = round(mp3_seconds(source) * 1000)
+        if source != Path(e.mp3) and abs(ms - e.duration_ms) >= LENGTH_LIMIT_SEC * 1000:
+            raise BatchProblem(
+                3,
+                f"{e.artist} - {e.title}: 48kHz로 맞추면 적은 길이와 1초 이상 달라져요",
+            )
         mp3.make(source, target, tags)
     except mp3.BadMp3 as err:  # NotConverted도 여기로 온다
         raise BatchProblem(3, f"{e.artist} - {e.title}: {err}") from err
