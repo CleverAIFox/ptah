@@ -232,7 +232,7 @@ def test_dropped_files_go_into_the_basket(tmp_path):
     document = FakeDocument()
     view = SimpleNamespace(dom=SimpleNamespace(document=document))
     basket = Basket()
-    app._take_drops(view, basket)  # pyright: ignore[reportArgumentType]
+    app._take_drops(view, basket.add_paths)  # pyright: ignore[reportArgumentType]
     assert document.handlers["dragover"].prevent_default
     drop = document.handlers["drop"]
     assert drop.prevent_default

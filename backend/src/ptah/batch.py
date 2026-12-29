@@ -656,18 +656,12 @@ def compare(work: jobs.Work, state: State, tools: Tools) -> State:
         ):
             problems.append(f"{name}: 백업의 값이 달라요")
         check = work.folder / f"check-{i}.mp3"
-        for where, fetch in (
-            ("오라클", lambda key=str(m.mp3["key"]): tools.objects.get(key)),
-            ("백업", lambda key=str(m.mp3["key"]): got.file(key)),
-        ):
-            try:
-                check.write_bytes(fetch())
-                if mp3.sound(check) != m.mp3["sound"]:
-                    problems.append(f"{name}: {where}의 mp3 소리가 달라요")
-            except Exception:  # noqa: BLE001 - 받지 못한 것도 다른 것이다
-                problems.append(f"{name}: {where}에서 mp3를 받지 못했어요")
-            finally:
-                check.unlink(missing_ok=True)
+        problems += [
+            f"{name}: {p}"
+            for p in _fetched(
+                tools.objects, got, str(m.mp3["key"]), check, m.mp3["sound"]
+            )
+        ]
     problems += count_after(tools, state, got)
     if problems:
         state.problems = problems
@@ -678,6 +672,39 @@ def compare(work: jobs.Work, state: State, tools: Tools) -> State:
     _write_state(work, state)
     work.drop_files()
     return state
+
+
+def _fetched(
+    objects: Objects, got: backup.Restored, key: str, check: Path, sound: str
+) -> list[str]:
+    """오라클과 백업에서 mp3를 다시 받아 소리 지문을 견준다."""
+    problems: list[str] = []
+    for where, fetch in (
+        ("오라클", lambda: objects.get(key)),
+        ("백업", lambda: got.file(key)),
+    ):
+        try:
+            check.write_bytes(fetch())
+            if mp3.sound(check) != sound:
+                problems.append(f"{where}의 mp3 소리가 달라요")
+        except Exception:  # noqa: BLE001 - 받지 못한 것도 다른 것이다
+            problems.append(f"{where}에서 mp3를 받지 못했어요")
+        finally:
+            check.unlink(missing_ok=True)
+    return problems
+
+
+def check_one(
+    objects: Objects, got: backup.Restored, row: dict[str, Any], check: Path, sound: str
+) -> list[str]:
+    """저장한 한 곡을 오라클과 백업에서 견준다(곡 추가와 mp3 바꾸기가 같이 쓴다)."""
+    problems: list[str] = []
+    saved = {r["track_id"]: r for r in got.tables["track"]}
+    hf = saved.get(row["track_id"])
+    keys = ("title", "artist", "lyrics", "mp3_key", "sound_sha256")
+    if hf is None or any(hf[k] != row[k] for k in keys):
+        problems.append("백업의 값이 달라요")
+    return problems + _fetched(objects, got, str(row["mp3_key"]), check, sound)
 
 
 # ── 7. 삭제

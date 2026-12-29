@@ -15,6 +15,10 @@ mp3는 DB의 산출물이므로 값이 바뀌면 다시 만든다.
 - 여러 곡을 고치면 mp3를 동시에 몇 곡씩 다시 만든다. 하나라도 실패하면 모두 취소한다.
 - 태그 값이 그대로인 곡(길이, 출처만 바뀜)은 mp3를 다시 만들지 않는다.
 - 되돌리기는 화면이 보낸 번호로 한다. 이미 되돌린 번호면 아무것도 하지 않는다.
+- mp3 바꾸기(한 곡씩): 고른 새 mp3에 지금의 제목, 가사, 앨범아트를 넣어 완성본을
+  만든다. 견줄 소리 지문은 새 파일의 것이다. 적힌 길이와 1초 이상 다르면 저장하지
+  않는다. 소리가 지금과 같으면 바꿀 것이 없다고 알린다. 저장 뒤는 곡 추가와 같다:
+  백업 → 대조 → 고른 파일 지우기. 꺼져도 이어 한다. 되돌리기 한 번에 함께 돌아간다.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import jobs, mp3, space
+from . import backup, jobs, mp3, space
 from .finish import fingerprint
 from .ingest import mp3_seconds
 from .library import Change, EditRow, Full, Library, Mp3, Refused, Undone
@@ -38,6 +42,8 @@ from .objects import Objects, sha256_file
 log = logging.getLogger("ptah.edits")
 
 AT_ONCE = 3
+LENGTH = "길이가 달라요. 다른 버전이면 길이와 가사를 확인해 주세요"
+SAME_SOUND = "지금 mp3와 소리가 같아요. 바꿀 것이 없어요"
 KINDS = ("수정", "삭제", "되돌리기")
 UNKNOWN = "저장됐는지 아직 몰라요. 연결되면 다시 확인해요"
 
@@ -122,14 +128,52 @@ class _Made:
     path: Path | None  # 새로 올릴 파일. 그대로면 None
 
 
+def _new_mp3(record: dict[str, Any], row: dict[str, Any], change: Change) -> Path:
+    """고른 새 mp3가 그대로 있고, 길이가 맞고, 소리가 다른지 본다.
+
+    Raises:
+        EditProblem: 없거나 바뀌었거나, 길이가 1초 이상 다르거나, 소리가 같다.
+    """
+    picked = record["mp3"]
+    path = Path(picked["path"])
+    try:
+        if (
+            path.stat().st_size != picked["size"]
+            or sha256_file(path) != picked["sha256"]
+        ):
+            raise EditProblem(f"고른 뒤 바뀐 mp3예요: {path.name}")
+        seconds = mp3_seconds(path)
+        new_sound = mp3.sound(path)
+    except OSError as e:
+        raise EditProblem(f"고른 mp3가 없어요: {path.name}") from e
+    except Exception as e:  # noqa: BLE001 - 읽지 못하는 mp3
+        if isinstance(e, EditProblem):
+            raise
+        raise EditProblem(f"mp3를 읽지 못했어요: {path.name}") from e
+    if new_sound == row["sound_sha256"]:
+        raise EditProblem(SAME_SOUND)
+    want_ms = (
+        change.duration_ms if change.duration_ms is not None else row["duration_ms"]
+    )
+    if abs(seconds * 1000 - int(want_ms)) >= 1000:
+        raise EditProblem(LENGTH)
+    picked["sound"] = new_sound
+    return path
+
+
 def _make(
     lib: Library,
     objects: Objects,
     folder: Path,
     row: dict[str, Any],
     change: Change,
+    new_mp3: Path | None = None,
+    new_sound: str | None = None,
 ) -> _Made:
-    """새 태그로 완성본을 작업 폴더에 만든다. 올리지는 않는다."""
+    """새 태그로 완성본을 작업 폴더에 만든다. 올리지는 않는다.
+
+    `new_mp3`가 있으면 그 파일의 소리로 만든다(mp3 바꾸기).
+    """
     if change.art is not None:
         art, mime = change.art, str(change.art_mime)
     else:
@@ -139,27 +183,30 @@ def _make(
         art, mime = found
     tags = _tags(row, change, art, mime)
     want = fingerprint(tags, hashlib.sha256(art).hexdigest())
-    if want == row["mp3_tags"]:
+    sound = new_sound or str(row["sound_sha256"])
+    if new_mp3 is None and want == row["mp3_tags"]:
         same = Mp3(
             row["mp3_key"], row["mp3_bytes"], row["mp3_ms"], want, row["sound_sha256"]
         )
         return _Made(same, None)
-    source = folder / f"{row['track_id']}-source.mp3"
     target = folder / f"{row['track_id']}.mp3"
-    objects.download(str(row["mp3_key"]), source)
+    if new_mp3 is not None:
+        source = new_mp3  # 고른 파일은 읽기만 한다
+    else:
+        source = folder / f"{row['track_id']}-source.mp3"
+        objects.download(str(row["mp3_key"]), source)
     try:
         mp3.make(source, target, tags)  # 다시 읽어 태그를 견주고 소리가 같은지 본다
     except mp3.BadMp3 as e:
         raise EditProblem(f"{row['artist']} - {row['title']}: {e}") from e
     finally:
-        source.unlink(missing_ok=True)
-    if mp3.sound(target) != row["sound_sha256"]:
+        if new_mp3 is None:
+            source.unlink(missing_ok=True)
+    if mp3.sound(target) != sound:
         raise EditProblem(f"{row['artist']} - {row['title']}: 소리 데이터가 달라요")
     key = sha256_file(target)
     ms = round(mp3_seconds(target) * 1000)
-    return _Made(
-        Mp3(key, target.stat().st_size, ms, want, str(row["sound_sha256"])), target
-    )
+    return _Made(Mp3(key, target.stat().st_size, ms, want, sound), target)
 
 
 # ── 진행 기록
@@ -191,8 +238,12 @@ def _edits_from(raw: dict[str, Any] | None) -> dict[int, Sequence[EditRow]] | No
 
 
 def keep_keys(lib: Library, jobs_dir: Path | None, mine: str = "") -> set[str]:
-    """지우면 안 되는 mp3: DB와 되돌리기 기록이 가리키는 것, 다른 일의 기록의 것."""
-    keep = lib.mp3_keys()
+    """지우면 안 되는 mp3: DB와 되돌리기 기록이 가리키는 것, 저장 전인 일이 올린 것.
+
+    기록을 먼저 읽고 DB를 읽는다. 그사이 저장한 일의 mp3는 DB 쪽에 든다.
+    저장을 마친 일의 올린 목록은 지키지 않는다(DB가 가리키는 것만 남는다).
+    """
+    keep: set[str] = set()
     for other in jobs.records(jobs_dir):  # 지금 돌고 있는(잠긴) 일도
         if other == mine:
             continue
@@ -200,8 +251,18 @@ def keep_keys(lib: Library, jobs_dir: Path | None, mine: str = "") -> set[str]:
             raw = jobs.Work(other, jobs_dir).load()
         except OSError, ValueError:
             continue
-        keep |= set(raw.get("uploading", [])) | set(raw.get("candidates", []))
-    return keep
+        if not _saved_record(raw):
+            keep |= set(raw.get("uploading", []))
+        keep |= set(raw.get("candidates", []))
+    return keep | lib.mp3_keys()
+
+
+def _saved_record(raw: dict[str, Any]) -> bool:
+    """DB 저장을 마친 기록인가(곡 추가는 4단계, 수정은 백업 단계부터)."""
+    step = raw.get("step")
+    if isinstance(step, int):
+        return step >= 4  # 저장 결과를 모르는 동안(saving)은 3단계다
+    return step in ("백업", "대조", "지우기")
 
 
 def _drop(
@@ -266,8 +327,13 @@ def edit(
     edits: dict[int, Sequence[EditRow]] | None = None,
     progress: Callable[[int, int], None] = lambda _d, _t: None,
     where: Where | None = None,
+    new_mp3: Path | None = None,
+    bucket: backup.Bucket | None = None,
 ) -> int:
     """여러 곡을 고치고 mp3를 다시 만든다. 되돌리기 번호를 돌려준다.
+
+    `new_mp3`가 있으면 한 곡의 mp3를 그 파일로 바꾼다. 그때는 백업(`bucket`),
+    대조, 고른 파일 지우기까지 한다.
 
     Raises:
         EditProblem: 실패했다. 저장 전이면 아무것도 바뀌지 않았다.
@@ -277,6 +343,8 @@ def edit(
     ids = sorted(set(track_ids))
     if not ids:
         raise EditProblem("고를 곡이 없어요")
+    if new_mp3 is not None and (len(ids) != 1 or bucket is None):
+        raise EditProblem("mp3는 한 곡씩 바꿔요")
     work = jobs.Work(jobs.new_id("수정"), where.jobs_dir, where.work_dir).lock()
     try:
         record: dict[str, Any] = {
@@ -288,8 +356,22 @@ def edit(
             "step": "만들기",
             "uploading": [],
         }
+        if new_mp3 is not None:
+            try:
+                record["mp3"] = {
+                    "path": str(new_mp3),
+                    "size": new_mp3.stat().st_size,
+                    "sha256": sha256_file(new_mp3),
+                }
+            except OSError as e:
+                work.finish()
+                raise EditProblem(f"고른 mp3가 없어요: {new_mp3.name}") from e
         work.save(record)
-        return _edit(lib, objects, work, record, progress, where)
+        done = _edit(lib, objects, work, record, progress, where)
+        if "mp3" in record:
+            assert bucket is not None
+            _replace_rest(lib, objects, bucket, work, record)
+        return done
     finally:
         work.release()
 
@@ -315,10 +397,14 @@ def _edit(
             raise EditProblem("없는 곡이 있어요")
         rows.append(row)
     try:
+        new_mp3 = _new_mp3(record, rows[0], change) if "mp3" in record else None
+        new_sound = record["mp3"]["sound"] if new_mp3 is not None else None
         made: dict[int, _Made] = {}
         with ThreadPoolExecutor(AT_ONCE) as pool:
             futures = {
-                r["track_id"]: pool.submit(_make, lib, objects, work.folder, r, change)
+                r["track_id"]: pool.submit(
+                    _make, lib, objects, work.folder, r, change, new_mp3, new_sound
+                )
                 for r in rows
             }
             for n, (track_id, f) in enumerate(futures.items(), 1):
@@ -359,6 +445,48 @@ def _edit(
         work.finish()
         raise EditProblem(str(e)) from e
     return _saved(work, record)
+
+
+# ── mp3 바꾸기의 저장 뒤: 곡 추가와 같다(백업 → 대조 → 고른 파일 지우기)
+def _replace_rest(
+    lib: Library,
+    objects: Objects,
+    bucket: backup.Bucket,
+    work: jobs.Work,
+    record: dict[str, Any],
+) -> None:
+    from . import archive, batch
+
+    if record["step"] == "백업":
+        jobs.retry(lambda: archive.take(lib, objects, bucket), base=5, what="백업")
+        record["step"] = "대조"
+        work.save(record)
+    if record["step"] == "대조":
+        (track_id,) = record["ids"]
+        row = lib.song(track_id)
+        sound = str(record["mp3"]["sound"])
+        problems: list[str] = []
+        if row is None or row["sound_sha256"] != sound:
+            problems.append("오라클의 값이 달라요")
+        else:
+            got = backup.read(bucket)
+            problems += batch.check_one(
+                objects, got, row, work.folder / "check.mp3", sound
+            )
+        if problems:
+            raise EditProblem(
+                "대조가 맞지 않아 고른 mp3를 지우지 않았어요: " + ", ".join(problems)
+            )
+        record["step"] = "지우기"
+        work.save(record)
+    if record["step"] == "지우기":
+        path = Path(record["mp3"]["path"])
+        if path.exists() and sha256_file(path) == record["mp3"]["sha256"]:
+            batch._remove(path)
+        pair = path.with_name(f"._{path.name}")
+        if pair.is_file():
+            batch._remove(pair)
+        work.finish()
 
 
 # ── 삭제
@@ -449,7 +577,12 @@ def _undo(
 
 
 # ── 다시 켰을 때
-def recover(lib: Library, objects: Objects, where: Where | None = None) -> list[str]:
+def recover(
+    lib: Library,
+    objects: Objects,
+    where: Where | None = None,
+    bucket: backup.Bucket | None = None,
+) -> list[str]:
     """덜 끝난 수정, 삭제, 되돌리기를 끝낸다. 백업만 남은 일의 이름을 돌려준다.
 
     끝내지 못한 것(연결이 없음 등)은 기록을 남기고 다음에 다시 한다.
@@ -465,7 +598,12 @@ def recover(lib: Library, objects: Objects, where: Where | None = None) -> list[
             continue
         try:
             record = work.load()
-            if record["step"] != "백업":
+            after_save = "mp3" in record and record["step"] in (
+                "백업",
+                "대조",
+                "지우기",
+            )
+            if record["step"] != "백업" and not after_save:
                 kind = record["kind"]
                 if kind == "수정":
                     _edit(lib, objects, work, record, lambda _d, _t: None, where)
@@ -473,6 +611,8 @@ def recover(lib: Library, objects: Objects, where: Where | None = None) -> list[
                     _delete(lib, work, record, where)
                 else:
                     _undo(lib, objects, work, record, where)
+            if "mp3" in record and bucket is not None:
+                _replace_rest(lib, objects, bucket, work, record)
             if work.record.exists():
                 waiting.append(id)
         except Exception as e:  # noqa: BLE001 - 다음에 켤 때 다시 한다
@@ -495,7 +635,8 @@ def finish_saved(before: float, where: Where | None = None) -> int:
             continue
         try:
             record = work.load()
-            if record.get("step") == "백업" and record.get("saved_at", 1e18) <= before:
+            done = record.get("step") == "백업" and "mp3" not in record
+            if done and record.get("saved_at", 1e18) <= before:
                 work.finish()
                 n += 1
         except OSError, ValueError:

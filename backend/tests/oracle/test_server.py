@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes import picked, spelling
@@ -171,6 +172,38 @@ def test_edit_job_and_preview(parts) -> None:  # noqa: ANN001
     }  # 빈 칸은 그대로
     bad = c.post("/api/edit", json={"ids": [a], "art": "R0lGODlh"})  # GIF
     assert bad.status_code == 400 and "JPEG나 PNG" in bad.json()["detail"]
+
+
+def test_mp3_swap_through_the_edit_window(parts) -> None:  # noqa: ANN001
+    """수정 창이 열린 동안 놓은 mp3는 그 창의 칸으로, 닫히면 넣기 바구니로 간다."""
+    from fakes import mp3 as fake_mp3
+
+    ctx, tmp_path = parts
+    a, b = ctx.lib.add([made(ctx.objects, tmp_path, t, "갑") for t in ("가", "나")])
+    c = client_for(parts)
+    app: Any = c.app
+    new = tmp_path / "pick" / "새 녹음.mp3"
+    new.parent.mkdir()
+    new.write_bytes(fake_mp3(180, take=3))
+    c.post("/api/edit/drop", json={"edit": True})
+    app.state.dropped([new])
+    chosen = c.get("/api/edit/mp3").json()
+    assert chosen["name"] == "새 녹음.mp3" and round(chosen["seconds"]) == 180
+    assert app.state.basket.files == []  # 넣기 바구니로 가지 않았다
+    two = c.post("/api/edit", json={"ids": [a, b], "mp3": True})
+    assert two.status_code == 400 and "한 곡씩" in two.json()["detail"]
+    c.post("/api/edit", json={"ids": [a], "mp3": True})
+    job = wait(c, lambda j: j["code"] is not None, "job")
+    assert job["code"] == 0, job
+    row = ctx.lib.song(a)
+    assert row is not None and row["sound_sha256"] != ctx.lib.song(b)["sound_sha256"]
+    assert not new.exists()  # 백업과 대조 뒤 고른 파일을 지웠다
+    assert c.get("/api/edit/mp3").json() is None
+    c.post("/api/edit/drop", json={"edit": False})
+    other = tmp_path / "pick" / "넣을 곡.mp3"
+    other.write_bytes(fake_mp3(120))
+    app.state.dropped([other])
+    assert [f.name for f in app.state.basket.files] == ["넣을 곡.mp3"]
 
 
 def test_batch_through_the_server(parts, folder: Path) -> None:  # noqa: ANN001, F811

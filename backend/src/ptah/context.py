@@ -229,7 +229,7 @@ class Context:
             self.where = where
         try:
             jobs.sweep(self.where.jobs_dir, self.where.work_dir)
-            if edits.recover(self.lib, self.objects, self.where):
+            if edits.recover(self.lib, self.objects, self.where, self.bucket):
                 self.changed(art=True)  # 백업만 남은 일이 있다
         except Exception as e:  # noqa: BLE001 - 열기를 막지 않는다
             log.warning("덜 끝난 일을 잇지 못함: %s", e)
