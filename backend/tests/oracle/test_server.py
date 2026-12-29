@@ -106,7 +106,7 @@ def test_waking_state_is_shown(parts) -> None:  # noqa: ANN001
 
 def test_songs_art_and_ranged_play(parts) -> None:  # noqa: ANN001
     ctx, tmp_path = parts
-    [a] = ctx.lib.add(ctx.lib.start_batch(), [made(ctx.objects, tmp_path, "가", "갑")])
+    [a] = ctx.lib.add([made(ctx.objects, tmp_path, "가", "갑")])
     c = client_for(parts)
     [s] = c.get("/api/songs").json()
     assert s["id"] == a and s["title"] == "가" and "lyrics" not in s
@@ -130,7 +130,6 @@ def test_songs_art_and_ranged_play(parts) -> None:  # noqa: ANN001
 def test_delete_undo_and_playlists(parts) -> None:  # noqa: ANN001
     ctx, tmp_path = parts
     a, b = ctx.lib.add(
-        ctx.lib.start_batch(),
         [made(ctx.objects, tmp_path, t, "갑") for t in ("가", "나")],
     )
     c = client_for(parts)
@@ -156,7 +155,6 @@ def test_delete_undo_and_playlists(parts) -> None:  # noqa: ANN001
 def test_edit_job_and_preview(parts) -> None:  # noqa: ANN001
     ctx, tmp_path = parts
     a, b = ctx.lib.add(
-        ctx.lib.start_batch(),
         [made(ctx.objects, tmp_path, t, "갑") for t in ("가", "나")],
     )
     c = client_for(parts)

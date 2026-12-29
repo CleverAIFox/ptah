@@ -64,12 +64,17 @@ def test_one_wrong_number_stamps_nothing(store, box):
 def test_verify_command_says_what_is_left(store, box, capsys):
     box()
     load(store, box("노래2/나//앨범2///3:00", "나-노래2", 180, "노래2", "앨범2"))
-    assert cli.main(["verify", "1", "9"]) == 1
-    assert "없는 번호라 아무것도 찍지 않았어요: [9]" in capsys.readouterr().out
-    assert cli.main(["verify", "1"]) == 0
+    first = register.unverified(store)[0][1]
+    assert cli.main(["verify", first, "없는 가수 - 없는 곡"]) == 1
+    said = capsys.readouterr().out
+    assert (
+        "확인을 기다리는 곡에 없어 아무것도 찍지 않았어요: 없는 가수 - 없는 곡" in said
+    )
+    assert len(register.unverified(store)) == 2  # 하나라도 없으면 아무것도 찍지 않는다
+    assert cli.main(["verify", first]) == 0
     assert "✓ 확인 1, 남은 곡 1" in capsys.readouterr().out
     assert cli.main(["unverified"]) == 0
-    assert capsys.readouterr().out.startswith("2\t노래2/나//앨범2///3:00////애플")
+    assert capsys.readouterr().out == "노래2/나//앨범2///3:00////애플\n"  # 번호 없음
 
 
 def test_numbers_have_no_holes_and_album_is_stored_once(store, box):

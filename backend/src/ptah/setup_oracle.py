@@ -10,7 +10,7 @@
 - 앱 사용자는 이 버킷의 객체 읽기·쓰기·지우기, 이 DB의 상태 읽기와 시작만 한다.
   막아야 할 일이 정말 막히는지 해 본다.
 - ADMIN은 DB 사용자를 만들 때 한 번만 쓴다. 표는 표 주인이 마이그레이션으로 만든다.
-- 예산 알림은 `--budget`일 때만 만든다.
+- 예산 알림은 만들지 않는다(ADR-0014).
   무료인지 공식 문서에서 확인하지 못했다(확인 필요).
 """
 
@@ -482,45 +482,6 @@ def check_app(config: dict[str, Any]) -> None:
     say(f"앱에 막힌 일: {', '.join(must_fail)} 모두 막힘(맞음)")
 
 
-def budget(budget_client: Any, tenancy: str, comp: str) -> None:
-    """실제 지출이 0을 넘으면 알린다. 받는 주소는 사용자가 직접 친다."""
-    import oci
-
-    models = oci.budget.models
-    found = [
-        b
-        for b in budget_client.list_budgets(tenancy, target_type="COMPARTMENT").data
-        if b.display_name == NAME
-    ]
-    if found:
-        say("예산 알림: 있음")
-        return
-    made = budget_client.create_budget(
-        models.CreateBudgetDetails(
-            compartment_id=tenancy,
-            target_type="COMPARTMENT",
-            targets=[comp],
-            amount=1,
-            reset_period="MONTHLY",
-            display_name=NAME,
-            description="Ptah: 무료를 넘으면 알린다",
-        )
-    ).data
-    to = input("알림 받을 메일 주소(화면에만 보이고 저장소에 남지 않음): ").strip()
-    budget_client.create_alert_rule(
-        made.id,
-        models.CreateAlertRuleDetails(
-            display_name="spend-over-zero",
-            type="ACTUAL",
-            threshold_type="ABSOLUTE",
-            threshold=0.01,
-            recipients=to,
-            message="Ptah 구획에서 실제 지출이 생겼습니다.",
-        ),
-    )
-    say("예산 알림: 만듦")
-
-
 def main(argv: list[str]) -> int:
     """만들고 확인한다."""
     import oci
@@ -554,8 +515,6 @@ def main(argv: list[str]) -> int:
             wallet(database_client, d.id)
         db_users_and_tables()
         check_app(app_config)
-        if "--budget" in argv:
-            budget(oci.budget.BudgetClient(config, signer=signer), tenancy, comp)
     except SetupProblem as e:
         say(f"멈춤: {e}")
         return 1

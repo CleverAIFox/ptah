@@ -265,8 +265,20 @@ def export_songs(
     return 1 if did["실패"] else 0
 
 
-def _export(folder: Path, ids: list[int], overwrite: bool, say: Say = print) -> int:
-    items = finished(cloud.connect(), ids or None)
+def _export(folder: Path, names: list[str], overwrite: bool, say: Say = print) -> int:
+    """곡은 `가수 - 곡명`이나 `곡명/가수`로 고른다(번호는 보이지 않는다, ADR-0014)."""
+    store = cloud.connect()
+    ids: list[int] = []
+    if names:
+        done = {
+            (str(r["artist"]).lower(), str(r["title"]).lower()): int(r["track_id"])
+            for r in store.rows("finished")
+        }
+        if missing := [n for n in names if _name(n) not in done]:
+            say("✕ 내보낼 완성 mp3가 없어요: " + ", ".join(missing))
+            return 1
+        ids = [done[_name(n)] for n in names]
+    items = finished(store, ids or None)
     if (clash := existing(items, folder)) and not overwrite:
         say(f"! 이미 있는 파일 {len(clash)}개는 건너뛰어요. 바꾸려면 --overwrite")
     return export_songs(folder, ids or None, overwrite, say)
@@ -322,17 +334,36 @@ def _golden() -> int:
 
 
 def _unverified(say: Say = print) -> int:
-    for track_id, line in unverified(cloud.connect()):
-        say(f"{track_id}\t{line}")
+    """곡 번호는 보이지 않는다(ADR-0014). 노래 목록 모양의 한 줄만 보인다."""
+    for _track_id, line in unverified(cloud.connect()):
+        say(line)
     return 0
 
 
-def _verify(track_ids: list[int], say: Say = print) -> int:
+def _name(text: str) -> tuple[str, str]:
+    """`곡명/가수...` 줄이나 `가수 - 곡명`을 (가수, 곡명) 열쇠로."""
+    if "/" in text:
+        title, artist = text.split("/")[:2]
+    elif " - " in text:
+        artist, title = text.split(" - ", 1)
+    else:
+        return ("", text.strip().lower())
+    return (artist.strip().lower(), title.strip().lower())
+
+
+def _verify(names: list[str], say: Say = print) -> int:
+    """`ptah unverified`가 보인 줄(또는 `가수 - 곡명`)로 곡을 고른다."""
     store = cloud.connect()
-    if missing := verify(store, track_ids):
-        say(f"✕ 없는 번호라 아무것도 찍지 않았어요: {missing}")
+    waiting = {_name(line): track_id for track_id, line in unverified(store)}
+    missing = [n for n in names if _name(n) not in waiting]
+    if missing:
+        say("✕ 확인을 기다리는 곡에 없어 아무것도 찍지 않았어요: " + ", ".join(missing))
         return 1
-    say(f"✓ 확인 {len(set(track_ids))}, 남은 곡 {len(unverified(store))}")
+    ids = sorted({waiting[_name(n)] for n in names})
+    if verify(store, ids):
+        say("✕ 그사이 없어진 곡이 있어 아무것도 찍지 않았어요")
+        return 1
+    say(f"✓ 확인 {len(ids)}, 남은 곡 {len(unverified(store))}")
     return 0
 
 
@@ -368,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     out = sub.add_parser("export", help="완성된 mp3를 폴더로 받는다")
     out.add_argument("folder", type=Path)
     out.add_argument(
-        "track_ids", type=int, nargs="*", metavar="번호", help="없으면 전부"
+        "names", nargs="*", metavar="곡", help="'가수 - 곡명'. 없으면 전부"
     )
     out.add_argument(
         "--overwrite", action="store_true", help="같은 이름의 파일을 바꾼다"
@@ -381,14 +412,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("golden", help="골든셋으로 띄어쓰기 규칙과 판정자를 잰다")
     sub.add_parser("unverified", help="확인 도장이 없는 곡을 보여 준다")
     stamp = sub.add_parser("verify", help="정답과 견준 곡에 확인 도장을 찍는다")
-    stamp.add_argument("track_ids", type=int, nargs="+", metavar="번호")
+    stamp.add_argument(
+        "names", nargs="+", metavar="곡", help="unverified가 보인 줄이나 '가수 - 곡명'"
+    )
     sub.add_parser("serve", help="화면을 연다(127.0.0.1에서만)")
     sub.add_parser("app", help="맥 앱 창으로 연다. 창을 닫으면 모두 꺼진다")
     setup = sub.add_parser(
         "oracle-setup", help="오라클 자원을 만들거나 확인한다(브라우저 로그인으로)"
     )
     setup.add_argument("--check", action="store_true", help="만들지 않고 확인만")
-    setup.add_argument("--budget", action="store_true", help="예산 알림도 만든다")
     args = ap.parse_args(argv)
     try:
         if args.command == "app":
@@ -406,12 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "oracle-setup":
             from .setup_oracle import main as setup_main
 
-            flags = [
-                f
-                for f, on in (("--check", args.check), ("--budget", args.budget))
-                if on
-            ]
-            return setup_main(flags)
+            return setup_main(["--check"] if args.check else [])
         if args.command in _CHANGES_SONGS and (args.command != "add" or args.write):
             with one_at_a_time(f"명령줄의 {args.command}"):
                 return _changing(args)
@@ -444,7 +471,7 @@ def _reading(args: argparse.Namespace) -> int:
     if args.command == "add":
         return _add(args.paths, args.write)
     if args.command == "export":
-        return _export(args.folder, args.track_ids, args.overwrite)
+        return _export(args.folder, args.names, args.overwrite)
     if args.command == "label":
         return _label(args.count)
     if args.command == "golden":
@@ -452,7 +479,7 @@ def _reading(args: argparse.Namespace) -> int:
     if args.command == "unverified":
         return _unverified()
     if args.command == "verify":
-        return _verify(args.track_ids)
+        return _verify(args.names)
     return _changes()
 
 

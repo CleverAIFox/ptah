@@ -65,14 +65,17 @@ def test_lyrics_saves_what_was_done_before_the_model_died(
 def test_run_waits_for_the_stamp(store, box, capsys, monkeypatch, no_model):
     root = box()
     cli.main(["add", *args(root), "--write"])
-    [(track_id, _)] = cli.unverified(store)
+    [(track_id, line)] = cli.unverified(store)
     assert cli.main(["run", *args(root)]) == 1
     out = capsys.readouterr().out
     assert "그대로 1" in out and "기다리는 곡 1" in out and "만듦 0" in out
     assert cli.main(["unverified"]) == 0
-    assert f"{track_id}\t말랑/Tokki//" in capsys.readouterr().out
-    assert cli.main(["verify", str(track_id), "999"]) == 1
-    assert cli.main(["verify", str(track_id)]) == 0
+    shown = capsys.readouterr().out
+    assert shown.startswith("말랑/Tokki//")  # 곡 번호는 보이지 않는다(ADR-0014)
+    assert str(track_id) not in shown.split("//")[0]
+    assert cli.main(["verify", line, "없는 곡/없는 가수"]) == 1
+    assert "없는 곡/없는 가수" in capsys.readouterr().out
+    assert cli.main(["verify", "Tokki - 말랑"]) == 0
     assert cli.main(["run"]) == 0
     assert "만듦 1" in capsys.readouterr().out
 

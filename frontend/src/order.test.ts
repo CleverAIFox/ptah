@@ -78,11 +78,13 @@ describe("셔플", () => {
 		const l = make(40, 40);
 		const heard = l.slice(0, 10);
 		let front = 0;
-		for (let k = 0; k < 50; k++)
+		// 50번이면 평균(1.28)이 1~2% 확률로 1.5를 넘어 CI가 흔들렸다. 같은 한계로 1,000번 본다
+		const runs = 1000;
+		for (let k = 0; k < runs; k++)
 			front += shuffle(l, heard)
 				.slice(0, 10)
 				.filter((s) => heard.includes(s)).length;
-		expect(front / 50).toBeLessThan(1.5); // 섞기만 하면 2.5곡쯤
+		expect(front / runs).toBeLessThan(1.5); // 섞기만 하면 2.5곡쯤
 	});
 	it("지금 곡과 같은 가수로 시작하지 않는다", () => {
 		const l = make(30, 3);

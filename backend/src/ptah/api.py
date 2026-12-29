@@ -28,7 +28,7 @@ from .cloud import CloudProblem, Offline, Over
 from .export import existing, finished
 from .gemma import JUDGE, MODEL
 from .ingest import Basket, Entry, Problem, parse_length, view
-from .register import changes, keep_word, polish_left, unverified, update
+from .register import changes, keep_word, polish_left, unverified, update, verify
 from .turn import Busy, take_turn
 
 HOST = "127.0.0.1"
@@ -489,7 +489,14 @@ def create_app(port: int = PORT, window: Window | None = None) -> FastAPI:
 
     @app.post("/api/verify")
     def stamp(body: Numbers) -> dict[str, object]:
-        return run_quick(lambda say: cli._verify(body.track_ids, say=say))
+        def stamp_ids(say: cli.Say) -> int:
+            if verify(cloud.connect(), body.track_ids):
+                say("✕ 없는 곡이 있어 아무것도 찍지 않았어요")
+                return 1
+            say(f"✓ 확인 {len(set(body.track_ids))}")
+            return 0
+
+        return run_quick(stamp_ids)
 
     @app.post("/api/songs/{track_id}")
     def edit(track_id: int, body: EditSong) -> dict[str, object]:

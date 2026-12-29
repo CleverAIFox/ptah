@@ -48,22 +48,22 @@ def lib(ora: oracledb.Connection, app_pool: oracledb.ConnectionPool) -> Library:
 
 
 def add(lib: Library, *songs: NewSong) -> list[int]:
-    return lib.add(lib.start_batch(), songs)
+    return lib.add(songs)
 
 
 def test_add_and_list_without_lobs(lib: Library) -> None:
     ids = add(
         lib, song("가"), song("나", edits=[EditRow(1, "웬지", "왠지", True, "맞음")])
     )
-    assert ids == [1, 2]
+    assert len(ids) == 2 and ids[0] < ids[1]  # 자동 번호. 값은 정하지 않는다
     rows = lib.songs()
     assert [r["title"] for r in rows] == ["가", "나"]
     assert not {"lyrics", "lyrics_raw", "art"} & set(rows[0])
     assert lib.status()["songs"] == 2
     assert lib.status()["albums"] == 1  # 같은 이름, 같은 그림
-    one = lib.song(2)
+    one = lib.song(ids[1])
     assert one is not None and one["lyrics"] == "가사"
-    assert lib.edits_of(2)[0]["after"] == "왠지"
+    assert lib.edits_of(ids[1])[0]["after"] == "왠지"
     assert lib.art(rows[0]["album_id"]) == (JPEG, "image/jpeg")
 
 
@@ -148,6 +148,28 @@ def test_edit_refuses_all_when_one_is_bad(lib: Library) -> None:
     assert lib.last_change() is None
     with pytest.raises(Refused, match="맞지 않아요"):
         lib.edit([a, b], Change(title="다른"), {a: mp3("1")})
+
+
+def test_undo_brings_back_the_old_lyrics_edits(lib: Library) -> None:
+    """가사를 고친 수정을 되돌리면 교정 기록도 옛것으로 돌아간다(ADR-0014)."""
+    old = [EditRow(1, "웬지", "왠지", True, "맞음")]
+    a, b = add(lib, song("가", edits=old), song("나"))  # 나는 교정 기록이 없다
+    new = [EditRow(1, "됬다", "됐다", True, None)]
+    change = lib.edit(
+        [a, b],
+        Change(lyrics="새 가사", lyrics_raw="새 가사"),
+        {a: mp3("새가"), b: mp3("새나")},
+        {a: new, b: new},
+    )
+    assert [e["before"] for e in lib.edits_of(a)] == ["됬다"]
+    assert [e["before"] for e in lib.edits_of(b)] == ["됬다"]
+    lib.undo(change)
+    assert [e["before"] for e in lib.edits_of(a)] == ["웬지"]
+    assert lib.edits_of(b) == []
+    # 가사를 바꾸지 않은 수정은 교정 기록을 건드리지 않는다
+    other = lib.edit([a], Change(artist="딴 가수"), {a: mp3("딴")})
+    lib.undo(other)
+    assert [e["before"] for e in lib.edits_of(a)] == ["웬지"]
 
 
 def test_delete_hides_and_undo_returns(lib: Library) -> None:
@@ -238,7 +260,6 @@ def test_dump_reads_one_moment(lib: Library) -> None:
     tables = lib.dump()
     assert set(tables) == {
         "album",
-        "batch",
         "track",
         "playlist",
         "playlist_track",
