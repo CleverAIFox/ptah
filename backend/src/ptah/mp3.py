@@ -142,6 +142,29 @@ def _info(frame: bytes) -> tuple[int, int] | str:
     return name, crc_at
 
 
+def info_frame_length(frame: bytes) -> int | None:
+    """첫 프레임이 Xing/Info 머리말 프레임이면 그 길이(바이트). 아니면 None."""
+    if len(frame) < 4 or frame[0] != 0xFF or frame[1] & 0xE0 != 0xE0:
+        return None
+    version, layer = frame[1] >> 3 & 3, frame[1] >> 1 & 3
+    rate_i, hz_i = frame[2] >> 4, frame[2] >> 2 & 3
+    if version == 1 or layer != 1 or rate_i in (0, 15) or hz_i == 3:
+        return None
+    mpeg1 = version == 3
+    kbps, hz = _KBPS[mpeg1][rate_i], _HZ[version][hz_i]
+    length = (144 if mpeg1 else 72) * kbps * 1000 // hz + (frame[2] >> 1 & 1)
+    mono = frame[3] >> 6 == 3
+    side = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+    at = 4 + (0 if frame[1] & 1 else 2) + side
+    return length if frame[at : at + 4] in (b"Xing", b"Info") else None
+
+
+def strip_tags(path: Path) -> None:
+    """ID3v2, ID3v1, APE를 모두 지운다. 소리 데이터는 그대로다."""
+    delete_ape(path)
+    delete_id3(path)
+
+
 def _label(frame: bytes) -> tuple[int, int] | str:
     """이름표가 LAME, Lavf, Lavc로 시작하면 그 자리. 아니면 손대지 않는 까닭."""
     found = _info(frame)

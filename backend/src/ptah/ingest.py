@@ -131,6 +131,15 @@ def split_lyrics(text: str) -> list[tuple[tuple[str, str] | None, str]]:
     return out
 
 
+def _rate(path: Path) -> str | None:
+    from . import resample
+
+    try:
+        return resample.NOTE if resample.needs(path) else None
+    except Exception:  # noqa: BLE001 - 읽지 못하면 알림만 없다(길이 검사가 막는다)
+        return None
+
+
 def _quality(path: Path) -> str | None:
     from . import mp3
 
@@ -199,6 +208,7 @@ class Planned:
     art: Picked | None = None
     mp3_seconds: float | None = None
     quality: str | None = None  # 320kbps가 아니면 실제 값(막지 않는다)
+    rate: str | None = None  # 48kHz가 아니면 "48kHz로 맞춰요"
     exists: bool = False
     problems: list[str] = field(default_factory=list)
 
@@ -217,6 +227,7 @@ class Planned:
             "art": self.art.name if self.art else None,
             "mp3Seconds": round(self.mp3_seconds, 1) if self.mp3_seconds else None,
             "quality": self.quality,
+            "rate": self.rate,
             "exists": self.exists,
             "problems": self.problems,
         }
@@ -537,6 +548,7 @@ def _pair(basket: Basket, known: set[tuple[str, str]]) -> Plan:
                 s.problems.append(str(err))
             else:
                 s.quality = _quality(s.mp3.path)
+                s.rate = _rate(s.mp3.path)
                 gap = abs(s.mp3_seconds - e.duration_ms / 1000)
                 if gap >= LENGTH_LIMIT_SEC:
                     s.problems.append(f"적은 길이와 mp3 길이가 {gap:.1f}초 달라요")

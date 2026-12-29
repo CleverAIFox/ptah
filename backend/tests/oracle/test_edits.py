@@ -263,6 +263,43 @@ def test_replace_mp3_with_the_same_sound_says_nothing_to_change(
     assert same.exists()
 
 
+def test_replace_with_44k_converts_and_judges_same_sound_after_converting(
+    setup,
+    tmp_path: Path,  # noqa: ANN001
+) -> None:
+    from test_resample import song, written
+
+    from ptah import backup, resample
+
+    lib, objects, (a, _b) = setup
+    bucket = backup.DirBucket(tmp_path / "hf")
+    pick = written(tmp_path / "새 녹음.mp3", song(180), 44100)
+    copy = pick.read_bytes()
+    edits.edit(
+        lib, objects, [a], Change(), where=_where(tmp_path), new_mp3=pick, bucket=bucket
+    )
+    row = lib.song(a)
+    assert row is not None
+    path = tmp_path / "got.mp3"
+    objects.download(row["mp3_key"], path)
+    assert resample.sample_rate(path) == 48000 and mp3.label(path) == "머리말 없음"
+    assert row["sound_sha256"] == mp3.sound(path)  # 맞춘 뒤의 소리로 셈했다
+    assert not pick.exists()  # 저장, 백업, 대조 뒤에 고른 원본을 지웠다
+    again = tmp_path / "또 고른 것.mp3"
+    again.write_bytes(copy)  # 같은 44.1kHz 파일을 다시 고르면 맞춘 뒤 같은 소리다
+    with pytest.raises(edits.EditProblem, match="소리가 같아요"):
+        edits.edit(
+            lib,
+            objects,
+            [a],
+            Change(),
+            where=_where(tmp_path),
+            new_mp3=again,
+            bucket=bucket,
+        )
+    assert again.read_bytes() == copy
+
+
 def test_replace_mp3_is_one_song_at_a_time(setup, tmp_path: Path) -> None:  # noqa: ANN001
     from ptah import backup
 

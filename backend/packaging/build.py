@@ -85,6 +85,31 @@ def audit(app: Path) -> list[str]:
     return bad
 
 
+def licenses(work: Path) -> Path:
+    """앱에 넣을 고지와 라이선스 전문(packaging/THIRD_PARTY_NOTICES.md)."""
+    import site
+
+    out = work / "licenses"
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copy(HERE / "THIRD_PARTY_NOTICES.md", out / "THIRD_PARTY_NOTICES.md")
+    packages = Path(site.getsitepackages()[0])
+    copies = {
+        "_soundfile_data/COPYING": "LGPL-2.1.txt",
+        "soundfile-*.dist-info/LICENSE": "soundfile-LICENSE.txt",
+        "soxr-*.dist-info/licenses/LICENSE.txt": "soxr-LICENSE.txt",
+        "soxr-*.dist-info/licenses/COPYING.LGPL": "soxr-COPYING.LGPL.txt",
+        "soxr-*.dist-info/licenses/LICENSE-libsoxr.txt": "soxr-libsoxr.txt",
+        "soxr-*.dist-info/licenses/LICENSE-PFFFT.txt": "soxr-PFFFT.txt",
+        "numpy-*.dist-info/licenses/LICENSE.txt": "numpy-LICENSE.txt",
+    }
+    for pattern, name in copies.items():
+        found = sorted(packages.glob(pattern))
+        if len(found) != 1:
+            sys.exit(f"라이선스 파일을 찾지 못했다: {pattern}")
+        shutil.copy(found[0], out / name)
+    return out
+
+
 def main() -> int:
     """화면을 만들고, 묶고, 판 번호를 적고, 임시 서명하고, 파일을 본다."""
     ap = argparse.ArgumentParser()
@@ -101,6 +126,7 @@ def main() -> int:
     shutil.rmtree(work, ignore_errors=True)
     shutil.rmtree(dist, ignore_errors=True)
     icns = icon(work)
+    notices = licenses(work)
     run(
         sys.executable,
         "-m",
@@ -121,6 +147,15 @@ def main() -> int:
         work,
         "--add-data",
         f"{FRONT / 'dist'}:screen",
+        "--add-data",
+        f"{notices}:licenses",
+        # 48kHz로 맞추는 도구(ADR-0014). 사용자 맥의 Homebrew에 기대지 않는다
+        "--collect-all",
+        "_soundfile_data",
+        "--collect-all",
+        "soxr",
+        "--hidden-import",
+        "soundfile",
         "--collect-data",
         "ptah",
         "--collect-all",
@@ -148,7 +183,7 @@ def main() -> int:
         "LSMinimumSystemVersion": "13.0",
         # 처음 SSD를 열 때 macOS가 묻는 창에 보일 까닭
         "NSRemovableVolumesUsageDescription": (
-            "외장 SSD의 노래raw를 읽고, 완성된 mp3와 백업을 SSD에 씁니다."
+            "외장 SSD에서 고른 곡 파일(mp3, 가사, 앨범아트, 목록)을 읽습니다."
         ),
     }
     info.write_bytes(plistlib.dumps(plist))

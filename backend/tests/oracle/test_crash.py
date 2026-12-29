@@ -24,7 +24,7 @@ import oracledb
 import pytest
 from fakes import mp3 as fake_mp3
 
-from ptah import archive, backup, edits
+from ptah import archive, backup, edits, resample
 from ptah.library import Change, Library
 from ptah.objects import DirObjects
 
@@ -57,19 +57,24 @@ def _child(args: dict[str, Any]) -> int:
 
 
 def _originals(folder: Path) -> None:
-    """곡 둘(맞춤법을 고칠 곡과 연주곡)을 폴더 셋에 나눠 둔다. 맥의 찌꺼기도 둔다."""
+    """곡 둘(맞춤법을 고칠 곡과 연주곡)을 폴더 셋에 나눠 둔다. 맥의 찌꺼기도 둔다.
+
+    연주곡은 44.1kHz라 48kHz로 맞춘다(resample).
+    """
+    from test_resample import song, written
+
     songs, words, arts = folder / "노래", folder / "가사", folder / "앨범아트"
     for d in (songs, words, arts):
         d.mkdir(parents=True)
         (d / ".DS_Store").write_bytes(b"finder")
         (folder / f"._{d.name}").write_bytes(b"apple double")  # 폴더의 짝
     (folder / "list.txt").write_text(
-        "가곡/갑가수//가 앨범///3:00\n나곡/을가수//나 앨범///2:00\n", encoding="utf-8"
+        "가곡/갑가수//가 앨범///3:00\n나곡/을가수//나 앨범///0:31\n", encoding="utf-8"
     )
     (songs / "갑가수-가곡.mp3").write_bytes(fake_mp3(180))
     (songs / "._갑가수-가곡.mp3").write_bytes(b"apple double")
     (songs / "._.DS_Store").write_bytes(b"apple double")
-    (songs / "을가수-나곡.mp3").write_bytes(fake_mp3(120))
+    written(songs / "을가수-나곡.mp3", song(31), 44100)
     (words / "가곡.txt").write_text("웬지 좋아\n그래", encoding="utf-8")
     (words / "나곡.txt").write_text("", encoding="utf-8")  # 연주곡
     (arts / "가 앨범.jfif").write_bytes(JPEG)
@@ -113,7 +118,12 @@ def _start(
     if scenario == "renew":
         from .test_renew import old_song
 
-        ids = lib.add([old_song(objects, src, t, "lavc") for t in ("가", "나")])
+        ids = lib.add(
+            [
+                old_song(objects, src, "가", "lavc"),
+                old_song(objects, src, "나", "lame", 44100),
+            ]
+        )
     else:
         ids = lib.add([made(objects, src, t, "갑") for t in ("가", "나")])
     shutil.rmtree(src)
@@ -191,6 +201,12 @@ def test_killed_anywhere_ends_like_one_go(
     if scenario == "replace":
         assert want["originals"] == []  # 고른 mp3와 그 짝을 지웠다
     assert want["backup_leftovers"] == [] and want["violations"] == []
+    if scenario in ("add", "renew"):  # 44.1kHz였던 곡까지 모두 48kHz다
+        objects = DirObjects(root / "objects")
+        for key in want["mp3"]:
+            path = tmp_path / "rate.mp3"
+            objects.download(key, path)
+            assert resample.sample_rate(path) == 48000
     assert points >= 2
     for k in range(1, points + 1):
         args = _start(scenario, root, lib, oracle_owner)

@@ -6,6 +6,10 @@
 되돌리기 기록이 아직 가리키는 옛 완성본은 지우지 않는다.
 
 먼저 받은 mp3가 DB의 옛 소리 지문과 같은지 본다(이름표를 0으로 보지 않는 옛 셈).
+
+48kHz가 아닌 곡은 48kHz로 맞춘 뒤 완성본을 만든다(`resample`). 소리 지문은 맞춘 뒤의
+소리로 새로 셈한다. 48kHz인 곡은 소리를 바꾸지 않는다. 도구의 판이 바뀌었고 아직
+저장하기 전이면 만들기부터 다시 한다.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import archive, backup, batch, edits, jobs, mp3, space
+from . import archive, backup, batch, edits, jobs, mp3, resample, space
 from .finish import fingerprint
 from .ingest import mp3_seconds
 from .library import Change, Library, Mp3, Refused
@@ -34,6 +38,8 @@ class Renewed:
     """한 일의 결과. 보고에 그대로 쓴다."""
 
     made: int = 0  # 다시 만든 곡
+    resampled: int = 0  # 그 가운데 48kHz로 맞춘 곡
+    unchanged_files: int = 0  # 다시 만들었어도 파일이 그대로인 곡(같은 이름)
     same: int = 0  # 이미 지금 규칙인 곡
     labels: dict[str, int] = field(
         default_factory=dict
@@ -79,6 +85,12 @@ def _go(
         (work.folder / f"{t}.mp3").exists() for t in record["made"]
     ):
         record["step"] = "만들기"  # 작업 폴더가 지워졌다: 다시 만든다(결과는 같다)
+    stale = record.get("resampled") and record.get("converter") != resample.CONVERTER_ID
+    if stale and (
+        record["step"] == "올리기"
+        or (record["step"] == "저장" and not record.get("tried"))
+    ):
+        record["step"] = "만들기"  # 도구 판이 바뀌었고 아직 저장 전: 원본에서 다시
     if record["step"] == "만들기":
         _make_all(lib, objects, work, record, progress)
         if not record["made"]:
@@ -109,7 +121,8 @@ def _go(
         record["step"] = "지우기"
         work.save(record)
     if record["step"] == "지우기":
-        olds = sorted({old for old, _m in made.values()})
+        olds = sorted({old for old, m in made.values() if old != m.key})
+        record["unchanged_files"] = sum(old == m.key for old, m in made.values())
         keep = edits.keep_keys(lib, where.jobs_dir, work.id)
         gone = [k for k in olds if k not in keep]
         if gone:
@@ -124,6 +137,8 @@ def _go(
 def _result(record: dict[str, Any]) -> Renewed:
     return Renewed(
         made=len(record.get("made", {})),
+        resampled=int(record.get("resampled", 0)),
+        unchanged_files=int(record.get("unchanged_files", 0)),
         same=int(record.get("same", 0)),
         labels=dict(record.get("labels", {})),
         low=dict(record.get("low", {})),
@@ -143,7 +158,7 @@ def _make_all(
     made: dict[str, dict[str, Any]] = {}
     labels: Counter[str] = Counter()
     low: Counter[str] = Counter()
-    same = 0
+    same = resampled = 0
     for n, short in enumerate(rows, 1):
         progress("만들기", n - 1, len(rows))
         row = lib.song(int(short["track_id"]))
@@ -172,12 +187,16 @@ def _make_all(
             if note := mp3.quality(source):
                 low[note] += 1
             try:
-                mp3.make(source, target, tags)  # 이름표와 CRC 11바이트 말고는 같다
-            except mp3.BadMp3 as e:
+                base = resample.prepared(source, work.folder)  # 48kHz면 그대로
+                resampled += base != source
+                mp3.make(base, target, tags)  # 이름표와 CRC 11바이트 말고는 같다
+            except mp3.BadMp3 as e:  # NotConverted도 여기로 온다
                 raise RenewProblem(f"{row['artist']} - {row['title']}: {e}") from e
             sound = mp3.sound(target)
-            if sound != mp3.sound(source):
+            if sound != mp3.sound(base):
                 raise RenewProblem(f"{row['artist']} - {row['title']}: 소리가 달라요")
+            if base != source:
+                base.unlink(missing_ok=True)
         finally:
             source.unlink(missing_ok=True)
         made[str(track_id)] = {
@@ -189,7 +208,14 @@ def _make_all(
             "sound": sound,
         }
     progress("만들기", len(rows), len(rows))
-    record |= {"made": made, "same": same, "labels": labels, "low": low}
+    record |= {
+        "made": made,
+        "same": same,
+        "labels": labels,
+        "low": low,
+        "resampled": resampled,
+        "converter": resample.CONVERTER_ID,
+    }
     work.save(record)
 
 

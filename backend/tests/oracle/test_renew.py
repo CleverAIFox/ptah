@@ -10,7 +10,7 @@ from pathlib import Path
 import oracledb
 import pytest
 
-from ptah import archive, backup, edits, finish, jobs, mp3, renew
+from ptah import archive, backup, edits, finish, jobs, mp3, renew, resample
 from ptah.ingest import mp3_seconds
 from ptah.library import Library, Mp3, NewSong
 from ptah.objects import DirObjects, sha256_file
@@ -20,11 +20,11 @@ from .test_library import JPEG, lib  # noqa: F401 - 픽스처
 __all__ = ["lib"]
 
 
-def encoded(path: Path, how: str) -> Path:
+def encoded(path: Path, how: str, hz: int = 48000) -> Path:
     """지어낸 소리(사인파 31초). how: lavc(FFmpeg 192k), lame(LAME 320k)."""
     if not (shutil.which("ffmpeg") and shutil.which("lame")):
         pytest.fail("ffmpeg와 lame이 필요하다(CI는 설치한다)")
-    sine = "sine=frequency=330:duration=31:sample_rate=44100"
+    sine = f"sine=frequency=330:duration=31:sample_rate={hz}"
     run = lambda *a: subprocess.run(a, check=True, capture_output=True)  # noqa: E731
     if how == "lame":
         wav = path.with_suffix(".wav")
@@ -50,10 +50,12 @@ def encoded(path: Path, how: str) -> Path:
     return path
 
 
-def old_song(objects: DirObjects, folder: Path, title: str, how: str) -> NewSong:
+def old_song(
+    objects: DirObjects, folder: Path, title: str, how: str, hz: int = 48000
+) -> NewSong:
     """1.0.0-rc.3까지의 완성본: 이름표를 그대로 두고, 지문은 옛 셈, 태그 지문은 1판."""
     folder.mkdir(parents=True, exist_ok=True)
-    out = encoded(folder / f"{title}.mp3", how)
+    out = encoded(folder / f"{title}.mp3", how, hz)
     tags = mp3.Tags(title, "갑", "앨범", "가사", JPEG, "image/jpeg")
     mp3._write(out, tags)  # 옛 make: 태그만 새로 쓴다
     key = sha256_file(out)
@@ -94,6 +96,7 @@ def test_renew_unifies_old_songs_and_deletes_old_files_by_list(
             old_song(objects, src, "나", "lavc"),
             old_song(objects, src, "다", "lame"),
             made(objects, tmp_path, "라", "갑"),  # 이미 지금 규칙
+            old_song(objects, src, "마", "lame", 44100),  # 48kHz로 맞출 곡
         ]
     )
     lib.verify(ids[:2])
@@ -112,10 +115,10 @@ def test_renew_unifies_old_songs_and_deletes_old_files_by_list(
 
     got = renew.run(lib, objects, bucket, where)
 
-    assert (got.made, got.same) == (3, 1)
-    assert got.labels == {"바꿀 것": 3}  # 이름표를 통일한 곡 수
+    assert (got.made, got.same, got.resampled) == (4, 1, 1)
+    assert got.labels == {"바꿀 것": 4}  # 받은 mp3의 이름표 상태
     assert got.low == {"192kbps예요": 2}  # 320kbps가 아닌 곡
-    assert got.deleted == 2 and got.kept == [before[ids[2]]["mp3_key"]]
+    assert got.deleted == 3 and got.kept == [before[ids[2]]["mp3_key"]]
     rows = {r["track_id"]: r for r in lib.songs()}
     saved = {r["track_id"]: r for r in backup.read(bucket).tables["track"]}
     for t in ids[:3]:
@@ -127,11 +130,18 @@ def test_renew_unifies_old_songs_and_deletes_old_files_by_list(
         assert mp3.label(path) == "통일됨" and new["sound_sha256"] == mp3.sound(path)
         assert saved[t]["sound_sha256"] == new["sound_sha256"]  # 백업까지 했다
     assert rows[ids[3]]["mp3_key"] == before[ids[3]]["mp3_key"]  # 손대지 않음
-    assert [rows[t]["verified"] for t in ids] == [1, 1, 0, 0]  # 도장은 그대로
+    # 44.1kHz였던 곡: 48kHz로 맞췄고 머리말이 없으며, 지문은 맞춘 소리로 새로 셈했다
+    path = tmp_path / "check.mp3"
+    objects.download(rows[ids[4]]["mp3_key"], path)
+    assert resample.sample_rate(path) == 48000 and mp3.label(path) == "머리말 없음"
+    assert rows[ids[4]]["sound_sha256"] == mp3.sound(path)
+    assert rows[ids[4]]["sound_sha256"] != before[ids[4]]["sound_sha256"]
+    assert before[ids[4]]["mp3_key"] not in objects.list()
+    assert [rows[t]["verified"] for t in ids] == [1, 1, 0, 0, 0]  # 도장은 그대로
     assert _count(oracle_owner, "change_set") == sets  # 되돌리기 목록에 없다
     assert jobs.unfinished(renew.KIND, where.jobs_dir) == []
     again = renew.run(lib, objects, bucket, where)
-    assert (again.made, again.same) == (0, 4)
+    assert (again.made, again.same) == (0, 5)
 
 
 def test_renew_stops_when_the_file_does_not_match_the_db(

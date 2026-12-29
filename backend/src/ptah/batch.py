@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import archive, backup, edits, jobs, mp3
+from . import archive, backup, edits, jobs, mp3, resample
 from . import space as capacity
 from .finish import fingerprint
 from .ingest import LENGTH_LIMIT_SEC, Plan, Planned, mp3_seconds
@@ -125,6 +125,7 @@ class Made:
     mp3: dict[str, Any]  # Mp3를 dict로
     file: str  # 작업 폴더 안의 완성본 이름
     art_file: str
+    converter: str = ""  # 48kHz로 맞췄으면 그 도구 판(resample.CONVERTER_ID)
 
 
 @dataclass
@@ -370,10 +371,11 @@ def _finish_mp3(e: Song, text: str, folder: Path) -> tuple[Path, Path, str, mp3.
     tags = mp3.Tags(e.title, e.artist, e.album, text, art, _mime(art))
     target = folder / f"{e.key}.mp3"
     try:
-        mp3.make(Path(e.mp3), target, tags)
-    except mp3.BadMp3 as err:
+        source = resample.prepared(Path(e.mp3), folder)  # 48kHz면 원본 그대로
+        mp3.make(source, target, tags)
+    except mp3.BadMp3 as err:  # NotConverted도 여기로 온다
         raise BatchProblem(3, f"{e.artist} - {e.title}: {err}") from err
-    if mp3.sound(target) != mp3.sound(Path(e.mp3)):
+    if mp3.sound(target) != mp3.sound(source):
         raise BatchProblem(3, f"{e.artist} - {e.title}: 소리 데이터가 달라졌어요")
     return target, art_file, art_sha, tags
 
@@ -431,6 +433,7 @@ def process(work: jobs.Work, state: State, tools: Tools) -> State:
                 asdict(finished),
                 target.name,
                 art_file.name,
+                resample.CONVERTER_ID if resample.needs(Path(e.mp3)) else "",
             )
         )
         _write_state(work, state)  # 한 곡마다 남겨 이어 한다
@@ -916,7 +919,24 @@ def resume(id: str, tools: Tools) -> State:
         work.release()
 
 
+def _stale(work: jobs.Work, state: State) -> State:
+    """저장 전인데 48kHz 도구 판이 바뀌었으면 그 곡은 원본에서 다시 만든다."""
+    if state.step >= 4 or state.saving:
+        return state  # 저장했거나 저장됐을 수 있다: 만든 것을 그대로 쓴다
+    old = [
+        m for m in state.made if m.converter and m.converter != resample.CONVERTER_ID
+    ]
+    if old:
+        for m in old:
+            (work.folder / m.file).unlink(missing_ok=True)
+        state.made = [m for m in state.made if m not in old]
+        state.step = min(state.step, 2)
+        _write_state(work, state)
+    return state
+
+
 def _go(work: jobs.Work, state: State, tools: Tools) -> State:
+    state = _stale(work, state)
     if state.step < 3:
         changed = [
             i.path

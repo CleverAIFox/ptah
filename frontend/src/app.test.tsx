@@ -70,6 +70,7 @@ function serve() {
 					name: "새 녹음.mp3",
 					seconds: 200,
 					quality: "192kbps예요",
+					rate: "48kHz로 맞춰요",
 				});
 			if (path === "/api/edit") return json({ command: "수정" });
 			if (path === "/api/playlists")
@@ -235,6 +236,7 @@ describe("보관함", () => {
 		fireEvent.click(within(dialog).getByText("파일 고르기"));
 		expect(await within(dialog).findByText("새 녹음.mp3")).toBeTruthy();
 		expect(within(dialog).getByText("192kbps예요")).toBeTruthy();
+		expect(within(dialog).getByText("48kHz로 맞춰요")).toBeTruthy();
 		fireEvent.click(within(dialog).getByText("저장"));
 		await waitFor(() =>
 			expect(calls.find((c) => c.path === "/api/edit")?.body).toEqual({
@@ -270,6 +272,7 @@ describe("노래 추가", () => {
 					art: null,
 					mp3Seconds: 221,
 					quality: "평균 192kbps예요(VBR)",
+					rate: "48kHz로 맞춰요",
 					exists: false,
 					problems: ["가사가 없어요"],
 				},
@@ -289,6 +292,7 @@ describe("노래 추가", () => {
 		).toBeTruthy();
 		expect(screen.getByText("1곡 추가").closest("button")?.disabled).toBe(true);
 		expect(screen.getByText("평균 192kbps예요(VBR)")).toBeTruthy(); // 음질은 알리기만
+		expect(screen.getByText("48kHz로 맞춰요")).toBeTruthy();
 		fireEvent.click(screen.getByText("제외"));
 		await waitFor(() =>
 			expect(calls.find((c) => c.path === "/api/ingest/remove")?.body).toEqual({

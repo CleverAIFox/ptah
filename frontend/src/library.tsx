@@ -1073,6 +1073,11 @@ function EditOne({
 												{mp3.quality}
 											</span>
 										)}
+										{mp3.rate && (
+											<span className="text-muted-foreground block text-xs">
+												{mp3.rate}
+											</span>
+										)}
 									</span>
 									{mp3.seconds !== null && (
 										<span className="text-muted-foreground tabular-nums">

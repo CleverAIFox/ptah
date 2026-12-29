@@ -8,14 +8,14 @@ from ptah.polish import Ask
 JPEG = b"\xff\xd8\xff\xe0art-"
 PNG = b"\x89PNG\r\n\x1a\nart-"
 FRAME = (
-    b"\xff\xfb\xe0\x00" + b"\x00" * 1040
-)  # MPEG1 Layer3 320k 44.1kHz 한 프레임(1044바이트)
+    b"\xff\xfb\xe4\x00" + b"\x00" * 956
+)  # MPEG1 Layer3 320k 48kHz 한 프레임(960바이트). 48kHz라 다시 인코딩하지 않는다
 
 
 def mp3(seconds: float, take: int = 0) -> bytes:
     """가짜 mp3. `take`가 다르면 소리 데이터가 다르다(다른 녹음)."""
     frame = FRAME[:4] + bytes([take % 256]) * (len(FRAME) - 4)
-    return frame * round(seconds * 40_000 / len(FRAME))  # 320k는 1초에 4만 바이트
+    return frame * int(seconds * 48_000 / 1152)  # 한 프레임은 1,152샘플(0.024초)
 
 
 def spelling(*pairs: tuple[str, str]) -> Ask:

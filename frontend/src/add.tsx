@@ -350,6 +350,11 @@ export function Add({
 																	{s.quality}
 																</div>
 															)}
+															{s.rate && (
+																<div className="text-muted-foreground mt-0.5 text-[13px]">
+																	{s.rate}
+																</div>
+															)}
 														</>
 													) : (
 														<Missing />

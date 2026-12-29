@@ -8,9 +8,12 @@ dependencies = [
     "huggingface-hub>=2.8",
     "kiwipiepy>=0.26",
     "mutagen>=1.47",
+    "numpy>=2.5.5",
     "oci>=2.150",
     "oracledb>=3",
     "pywebview>=6.2.1",
+    "soundfile==0.14.0",
+    "soxr==1.2.0",
     "uvicorn>=0.58.0",
 ]
 

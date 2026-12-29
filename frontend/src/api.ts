@@ -100,6 +100,8 @@ export type Planned = {
 	mp3Seconds: number | null;
 	/** 320kbps가 아니면 실제 값("192kbps예요"). 막지 않는다 */
 	quality?: string | null;
+	/** 48kHz가 아니면 "48kHz로 맞춰요" */
+	rate?: string | null;
 	exists: boolean;
 	problems: string[];
 };
@@ -129,6 +131,7 @@ export type NewMp3 = {
 	name: string;
 	seconds: number | null;
 	quality?: string | null;
+	rate?: string | null;
 };
 
 export type OneSong = {

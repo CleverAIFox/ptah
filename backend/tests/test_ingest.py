@@ -527,6 +527,7 @@ def test_plan_view_matches_the_screen(tmp_path):
         "art": "은빛서랍.jpg",
         "mp3Seconds": 200.0,
         "quality": None,  # 320kbps
+        "rate": None,  # 48kHz
         "exists": True,
         "problems": [],
     }

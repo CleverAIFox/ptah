@@ -32,7 +32,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import backup, jobs, mp3, space
+from . import backup, jobs, mp3, resample, space
 from .finish import fingerprint
 from .ingest import mp3_seconds
 from .library import Change, EditRow, Full, Library, Mp3, Refused, Undone
@@ -128,28 +128,38 @@ class _Made:
     path: Path | None  # 새로 올릴 파일. 그대로면 None
 
 
-def _new_mp3(record: dict[str, Any], row: dict[str, Any], change: Change) -> Path:
+def _new_mp3(
+    record: dict[str, Any], row: dict[str, Any], change: Change, folder: Path
+) -> Path:
     """고른 새 mp3가 그대로 있고, 길이가 맞고, 소리가 다른지 본다.
 
+    48kHz가 아니면 작업 폴더에 48kHz로 맞춘 것을 돌려준다. 길이와 「같은 소리」는
+    맞춘 뒤의 것으로 판단한다. 고른 파일은 읽기만 한다.
+
     Raises:
-        EditProblem: 없거나 바뀌었거나, 길이가 1초 이상 다르거나, 소리가 같다.
+        EditProblem: 없거나 바뀌었거나, 맞추지 못했거나, 길이가 1초 이상 다르거나,
+            소리가 같다.
     """
     picked = record["mp3"]
     path = Path(picked["path"])
+    name = path.name
     try:
         if (
             path.stat().st_size != picked["size"]
             or sha256_file(path) != picked["sha256"]
         ):
-            raise EditProblem(f"고른 뒤 바뀐 mp3예요: {path.name}")
+            raise EditProblem(f"고른 뒤 바뀐 mp3예요: {name}")
+        path = resample.prepared(path, folder)
         seconds = mp3_seconds(path)
         new_sound = mp3.sound(path)
+    except resample.NotConverted as e:
+        raise EditProblem(f"{name}: {e}") from e
     except OSError as e:
-        raise EditProblem(f"고른 mp3가 없어요: {path.name}") from e
+        raise EditProblem(f"고른 mp3가 없어요: {name}") from e
     except Exception as e:  # noqa: BLE001 - 읽지 못하는 mp3
         if isinstance(e, EditProblem):
             raise
-        raise EditProblem(f"mp3를 읽지 못했어요: {path.name}") from e
+        raise EditProblem(f"mp3를 읽지 못했어요: {name}") from e
     if new_sound == row["sound_sha256"]:
         raise EditProblem(SAME_SOUND)
     want_ms = (
@@ -419,7 +429,9 @@ def _edit(
             raise EditProblem("없는 곡이 있어요")
         rows.append(row)
     try:
-        new_mp3 = _new_mp3(record, rows[0], change) if "mp3" in record else None
+        new_mp3 = (
+            _new_mp3(record, rows[0], change, work.folder) if "mp3" in record else None
+        )
         new_sound = record["mp3"]["sound"] if new_mp3 is not None else None
         made: dict[int, _Made] = {}
         with ThreadPoolExecutor(AT_ONCE) as pool:
