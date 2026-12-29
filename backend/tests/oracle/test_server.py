@@ -10,7 +10,7 @@ import pytest
 from fakes import picked, spelling
 from fastapi.testclient import TestClient
 
-from ptah import backup, batch, context, server
+from ptah import backup, batch, edits, jobs, server
 from ptah.context import Context
 from ptah.library import Library
 from ptah.objects import DirObjects
@@ -39,7 +39,7 @@ def wait(
 
 @pytest.fixture
 def parts(lib: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
-    monkeypatch.setattr(context, "STATE", tmp_path / "state")
+    monkeypatch.setattr(jobs, "STATE", tmp_path / "state")
     objects = DirObjects(tmp_path / "objects")
     bucket = backup.DirBucket(tmp_path / "hf")
     ctx = Context(lib, objects, bucket, quiet=0.05)
@@ -64,7 +64,7 @@ def client_for(parts, **over) -> TestClient:  # noqa: ANN001
     values = {
         "open_context": lambda say: (say("보관함을 깨우는 중이에요", 0.5), ctx)[1],
         "tools": tools,
-        "work": tmp_path / "work",
+        "where": edits.Where(tmp_path / "jobs", tmp_path / "work", lambda _s: None),
         **over,
     }
     client = TestClient(server.create_app(**values), base_url=BASE)  # type: ignore[arg-type]
@@ -94,7 +94,9 @@ def test_waking_state_is_shown(parts) -> None:  # noqa: ANN001
             time.sleep(0.01)
         return ctx
 
-    app = server.create_app(slow, work=parts[1] / "work")
+    app = server.create_app(
+        slow, where=edits.Where(parts[1] / "jobs", parts[1] / "work")
+    )
     c = TestClient(app, base_url=BASE)
     s = wait(c, lambda s: s["state"] == "waking")
     assert s["text"] == "보관함을 깨우는 중이에요" and s["done"] == 0.3
@@ -143,7 +145,9 @@ def test_delete_undo_and_playlists(parts) -> None:  # noqa: ANN001
     assert [s["id"] for s in c.get("/api/songs").json()] == [b]
     undo = c.get("/api/status").json()["undo"]
     assert undo["kind"] == "삭제"
-    assert c.post("/api/undo", json={}).json()["songs"] == 1
+    assert c.post("/api/undo", json={"id": undo["id"]}).json()["songs"] == 1
+    again = c.post("/api/undo", json={"id": undo["id"]}).json()  # 두 번 눌러도 한 번
+    assert again["already"] is True and again["songs"] == 0
     assert {s["id"] for s in c.get("/api/songs").json()} == {a, b}
     c.post(f"/api/playlists/{p}/delete", json={})
     assert c.get("/api/playlists").json() == []

@@ -21,14 +21,13 @@ import hashlib
 import io
 import json
 import sys
-import tempfile
 import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from . import db, keychain
+from . import db, jobs, keychain
 
 PROFILE = "ptah"
 REGION = "ap-tokyo-1"
@@ -345,10 +344,10 @@ def wallet(client: Any, db_id: str) -> None:
 def _connect(user: str, password: str, wallet_zip: bytes, wallet_pw: str) -> Any:
     import oracledb
 
-    with tempfile.TemporaryDirectory(prefix="ptah-wallet-") as folder:
+    with jobs.scratch("지갑") as folder:  # 본인만 읽는 폴더. 끝나면 지운다
         with zipfile.ZipFile(io.BytesIO(wallet_zip)) as z:
             for name in ("ewallet.pem", "tnsnames.ora"):
-                target = Path(folder) / name
+                target = folder / name
                 target.write_bytes(z.read(name))
                 target.chmod(0o600)
         return oracledb.connect(
@@ -439,10 +438,10 @@ def check_app(config: dict[str, Any]) -> None:
     while True:
         try:
             objects = OciObjects(full)
-            with tempfile.NamedTemporaryFile() as f:
-                f.write(data)
-                f.flush()
-                objects.put(key, Path(f.name))
+            with jobs.scratch("권한확인") as folder:
+                probe = folder / "probe"
+                probe.write_bytes(data)
+                objects.put(key, probe)
             assert objects.get(key) == data
             r = objects.ranged(key, 2, 5)
             assert (r.status, b"".join(r.body)) == (206, data[2:6])

@@ -124,8 +124,38 @@ def test_edit_many_keeps_blanks_and_undo_restores(lib: Library) -> None:
     assert [r["verified_at"] for r in lib.dump()["track"]] == stamped  # 1초 아래까지
     assert sorted(undone.orphans) == sorted(m.key for m in new.values())
     assert lib.usage()["files"] == 2
-    with pytest.raises(Refused, match="이미 되돌렸"):
-        lib.undo(change)
+    after = lib.dump()
+    again = lib.undo(change)  # 두 번 보내도 한 번만 된다(ADR-0014)
+    assert again.already and again.tracks == [] and again.orphans == []
+    assert lib.dump() == after
+
+
+def test_undo_refuses_when_a_later_change_touches_the_same_song(lib: Library) -> None:
+    a, b = add(lib, song("가", "갑"), song("나", "을"))
+    first = lib.edit([a, b], Change(artist="병"), {a: mp3("1가"), b: mp3("1나")})
+    later = lib.edit([a], Change(artist="정"), {a: mp3("2가")})
+    with pytest.raises(Refused, match="나중 것부터"):
+        lib.undo(first)
+    lib.undo(later)
+    lib.undo(first)  # 나중 것을 되돌리면 된다
+    rows = {r["track_id"]: r for r in lib.songs()}
+    assert [rows[a]["artist"], rows[b]["artist"]] == ["갑", "을"]
+
+
+def test_change_set_number_given_before_commit(lib: Library) -> None:
+    (a,) = add(lib, song("가"))
+    row = lib.song(a)
+    assert row is not None
+    key = str(row["mp3_key"])
+    assert lib.tracks_by_mp3([key]) == {key: a}
+    cs = lib.new_change_set_id()
+    assert lib.change_set(cs) is None  # 받기만 하고 쓰지 않았다
+    assert lib.delete([a], cs) == cs
+    found = lib.change_set(cs)
+    assert found is not None and found["kind"] == "삭제" and found["undone_at"] is None
+    assert lib.tracks_by_mp3([key]) == {}  # 지운 곡은 없다
+    lib.undo(cs)
+    assert lib.tracks_by_mp3([key, "없는것"]) == {key: a}
 
 
 def test_new_art_makes_a_new_album_and_keeps_the_old(lib: Library) -> None:

@@ -63,7 +63,8 @@ import { Spinner } from "@/ui/spinner";
 import { TooltipProvider } from "@/ui/tooltip";
 
 type View = "library" | "add" | "review";
-type Toast = { text: string; can: boolean };
+// undo가 있으면 그 번호를 되돌리는 단추를 단다
+type Toast = { text: string; undo?: number };
 
 export function App() {
 	const [view, setView] = useState<View>("library");
@@ -81,7 +82,7 @@ export function App() {
 	const p = usePlayer();
 	const ready = status.state === "ready";
 	const say = useCallback(
-		(text: string, can = false) => setToast({ text, can }),
+		(text: string, undo?: number) => setToast({ text, undo }),
 		[],
 	);
 
@@ -163,15 +164,18 @@ export function App() {
 		[watch, say],
 	);
 
-	const undo = useCallback(async () => {
-		try {
-			await api.undo();
-			say("되돌렸어요");
-		} catch (e) {
-			say(e instanceof Problem ? e.message : "되돌리지 못했어요");
-		}
-		await load();
-	}, [load, say]);
+	const undo = useCallback(
+		async (id: number) => {
+			try {
+				await api.undo(id);
+				say("되돌렸어요");
+			} catch (e) {
+				say(e instanceof Problem ? e.message : "되돌리지 못했어요");
+			}
+			await load();
+		},
+		[load, say],
+	);
 	useEffect(() => {
 		const f = (e: KeyboardEvent) => {
 			if (
@@ -181,7 +185,7 @@ export function App() {
 				!(e.target as HTMLElement).closest("input,textarea")
 			) {
 				e.preventDefault();
-				if (status.undo) void undo();
+				if (status.undo) void undo(status.undo.id);
 			}
 		};
 		addEventListener("keydown", f);
@@ -189,7 +193,10 @@ export function App() {
 	}, [status.undo, undo]);
 	useEffect(() => {
 		if (!toast) return;
-		const t = setTimeout(() => setToast(null), toast.can ? 8000 : 4000);
+		const t = setTimeout(
+			() => setToast(null),
+			toast.undo !== undefined ? 8000 : 4000,
+		);
 		return () => clearTimeout(t);
 	}, [toast]);
 
@@ -199,9 +206,9 @@ export function App() {
 			: `‘${l[0].title}’을 ${verb}했어요`;
 	const remove = async (l: Song[]) => {
 		try {
-			await api.remove(l.map((s) => s.id));
+			const done = await api.remove(l.map((s) => s.id));
 			p.forget(new Set(l.map((s) => s.id)));
-			say(named(l, "삭제"), true);
+			say(named(l, "삭제"), done.undo);
 		} catch (e) {
 			say(e instanceof Problem ? e.message : "삭제하지 못했어요");
 		}
@@ -290,13 +297,15 @@ export function App() {
 							role="status"
 							className={`bg-foreground text-background absolute left-1/2 z-40 flex h-11 -translate-x-1/2 items-center gap-3 rounded-full pr-2 pl-5 text-sm whitespace-nowrap shadow-2xl ${p.now ? "bottom-[100px]" : "bottom-6"}`}
 						>
-							<span className={toast.can ? "" : "pr-3"}>{toast.text}</span>
-							{toast.can && (
+							<span className={toast.undo !== undefined ? "" : "pr-3"}>
+								{toast.text}
+							</span>
+							{toast.undo !== undefined && (
 								<button
 									type="button"
 									onClick={() => {
 										setToast(null);
-										void undo();
+										if (toast.undo !== undefined) void undo(toast.undo);
 									}}
 									className="hover:bg-background/15 focus-visible:ring-background flex h-8 items-center gap-1.5 rounded-full px-3 font-semibold outline-none focus-visible:ring-2"
 								>
@@ -328,7 +337,13 @@ export function App() {
 							download={(ids) => void begin(api.download(ids))}
 							undo={
 								status.undo
-									? { text: undoText, run: () => void undo() }
+									? {
+											text: undoText,
+											run: (
+												(id) => () =>
+													void undo(id)
+											)(status.undo.id),
+										}
 									: undefined
 							}
 						/>

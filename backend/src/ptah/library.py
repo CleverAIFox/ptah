@@ -145,6 +145,7 @@ class Undone:
     kind: str
     tracks: list[int]
     orphans: list[str]
+    already: bool = False  # 이미 되돌린 번호였다. 아무것도 더 하지 않았다
 
 
 @dataclass(frozen=True)
@@ -358,6 +359,7 @@ class Library:
         change: Change,
         mp3s: dict[int, Mp3],
         edits: dict[int, Sequence[EditRow]] | None = None,
+        change_set_id: int | None = None,
     ) -> int:
         """여러 곡을 한 번에 고친다. 빈 칸은 그대로 둔다. 되돌리기 번호를 돌려준다.
 
@@ -373,7 +375,7 @@ class Library:
         if change.art is not None and change.art_mime is None:
             raise Refused("앨범아트의 형식이 없어요")
         with self._tx() as cur:
-            change_set = _change_set(cur, "수정", ids)
+            change_set = _change_set(cur, "수정", ids, change_set_id)
             for track_id in ids:
                 cur.execute(
                     """SELECT a.title, a.album_id, a.art_mime FROM track t
@@ -440,11 +442,11 @@ class Library:
                     _add_edits(cur, track_id, edits[track_id])
             return change_set
 
-    def delete(self, track_ids: Sequence[int]) -> int:
+    def delete(self, track_ids: Sequence[int], change_set_id: int | None = None) -> int:
         """곡을 지운다. 7일 동안은 되돌릴 수 있다. 되돌리기 번호를 돌려준다."""
         ids = sorted(set(track_ids))
         with self._tx() as cur:
-            change_set = _change_set(cur, "삭제", ids)
+            change_set = _change_set(cur, "삭제", ids, change_set_id)
             cur.executemany(
                 "UPDATE track SET deleted_at = SYS_EXTRACT_UTC(SYSTIMESTAMP)"
                 " WHERE track_id = :1 AND deleted_at IS NULL",
@@ -453,6 +455,41 @@ class Library:
             if cur.rowcount != len(ids):  # 문장 전체에서 바뀐 줄 수
                 raise Refused("없거나 이미 지운 곡이 있어요")
             return change_set
+
+    def new_change_set_id(self) -> int:
+        """커밋 전에 받는 되돌리기 번호. 진행 기록에 먼저 적는다(ADR-0014)."""
+        return int(self._rows("SELECT change_set_seq.NEXTVAL AS n FROM dual")[0]["n"])
+
+    def change_set(self, change_set_id: int) -> dict[str, Any] | None:
+        """그 번호의 수정이나 삭제가 DB에 있나. 커밋 응답을 잃었을 때 묻는다."""
+        found = self._rows(
+            "SELECT kind, undone_at FROM change_set WHERE change_set_id = :c",
+            {"c": change_set_id},
+        )
+        return found[0] if found else None
+
+    def tracks_by_mp3(self, keys: Sequence[str]) -> dict[str, int]:
+        """이 mp3 이름으로 지금 있는(지우지 않은) 곡의 번호."""
+        if not keys:
+            return {}
+        with self._tx() as cur:
+            cur.execute(
+                "SELECT mp3_key, track_id FROM track WHERE deleted_at IS NULL"
+                " AND mp3_key IN (SELECT COLUMN_VALUE FROM TABLE(:k))",
+                k=cur.connection.gettype("SYS.ODCIVARCHAR2LIST").newobject(list(keys)),
+            )
+            return {str(k).strip(): int(t) for k, t in cur.fetchall()}
+
+    def undo_candidates(self, change_set_id: int) -> list[str]:
+        """되돌리면 아무도 안 가리키게 될 수 있는 mp3(그 수정이 만든 지금 mp3)."""
+        return [
+            str(r["k"])
+            for r in self._rows(
+                """SELECT t.mp3_key AS k FROM track t JOIN track_change x
+                ON x.track_id = t.track_id WHERE x.change_set_id = :c""",
+                {"c": change_set_id},
+            )
+        ]
 
     def last_change(self) -> dict[str, Any] | None:
         """되돌릴 수 있는 가장 최근의 수정이나 삭제."""
@@ -470,21 +507,35 @@ class Library:
     def undo(self, change_set_id: int) -> Undone:
         """수정이나 삭제를 되돌린다. 옛 값과 옛 mp3로 그대로 돌아간다.
 
+        이미 되돌린 번호면 아무것도 하지 않고 `already`로 답한다(두 번 보내도 한 번).
+
         Raises:
-            Refused: 이미 되돌렸거나 7일이 지났거나, 그사이 같은 이름의 곡이 생겼다.
+            Refused: 7일이 지났거나, 그 곡을 그 뒤에 또 바꿨거나,
+                그사이 같은 이름의 곡이 생겼다.
         """
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT kind FROM change_set WHERE change_set_id = :c
-                AND undone_at IS NULL
+                f"""SELECT kind, undone_at FROM change_set WHERE change_set_id = :c
                 AND changed_at > {_SINCE}
                 FOR UPDATE""",
                 c=change_set_id,
             )
             row = cur.fetchone()
             if row is None:
-                raise Refused("이미 되돌렸거나 7일이 지나 되돌릴 수 없어요")
+                raise Refused("7일이 지나 되돌릴 수 없어요")
             kind = str(row[0])
+            if row[1] is not None:
+                return Undone(change_set_id, kind, [], [], already=True)
+            cur.execute(
+                """SELECT COUNT(*) FROM change_set c WHERE c.change_set_id > :c
+                AND c.undone_at IS NULL AND EXISTS (
+                  SELECT 1 FROM track_change n JOIN track_change o
+                  ON o.track_id = n.track_id
+                  WHERE n.change_set_id = c.change_set_id AND o.change_set_id = :c)""",
+                c=change_set_id,
+            )
+            if cur.fetchone()[0]:
+                raise Refused("그 뒤에 이 곡을 또 바꿨어요. 나중 것부터 되돌려 주세요")
             cur.execute(
                 "SELECT track_id FROM track_change WHERE change_set_id = :c"
                 " ORDER BY track_id",
@@ -537,10 +588,10 @@ class Library:
         """
         with self._tx() as cur:
             before = _all_keys(cur)
+            # 되돌린 번호도 7일까지 둔다. 다시 보내면 "이미 되돌림"으로 답한다
             cur.execute(
                 f"""DELETE FROM change_set WHERE changed_at
-                < SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '{KEEP_DAYS}' DAY
-                OR undone_at IS NOT NULL"""
+                < SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '{KEEP_DAYS}' DAY"""
             )
             change_sets = cur.rowcount
             cur.execute(
@@ -826,11 +877,16 @@ def _add_edits(cur: oracledb.Cursor, track_id: int, edits: Sequence[EditRow]) ->
     )
 
 
-def _change_set(cur: oracledb.Cursor, kind: str, ids: Sequence[int]) -> int:
-    """바뀌기 전 값을 적는다."""
+def _change_set(
+    cur: oracledb.Cursor, kind: str, ids: Sequence[int], change_set_id: int | None
+) -> int:
+    """바뀌기 전 값을 적는다. 번호를 미리 받았으면 그 번호로 적는다."""
     out = cur.var(int)
     cur.execute(
-        "INSERT INTO change_set (kind) VALUES (:k) RETURNING change_set_id INTO :o",
+        "INSERT INTO change_set (change_set_id, kind)"
+        " VALUES (NVL(:c, change_set_seq.NEXTVAL), :k)"
+        " RETURNING change_set_id INTO :o",
+        c=change_set_id,
         k=kind,
         o=out,
     )

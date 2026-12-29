@@ -125,10 +125,10 @@ class HfBucket:
 
     def get(self, path: str) -> bytes:
         """Bucket과 같다."""
-        import tempfile
+        from . import jobs
 
-        with tempfile.TemporaryDirectory(prefix="ptah-") as tmp:
-            target = Path(tmp) / "f"
+        with jobs.scratch("백업받기") as tmp:
+            target = tmp / "f"
             self.api.download_bucket_files(
                 self.id, [(path, target)], raise_on_missing_files=True
             )

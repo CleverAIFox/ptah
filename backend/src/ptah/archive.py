@@ -9,16 +9,14 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import oracledb
 
-from . import backup
+from . import backup, jobs
 from .library import Library
 from .objects import Objects
 
@@ -140,9 +138,9 @@ def restore(
     follow_numbers(cur)
     want = {str(r["mp3_key"]) for t in ("track", "track_change") for r in got.tables[t]}
     have = objects.list()
-    with tempfile.TemporaryDirectory(prefix="ptah-restore-") as work:
+    with jobs.scratch("복원") as work:
         for key in sorted(want - set(have)):
-            path = Path(work) / key
+            path = work / key
             path.write_bytes(got.file(key))
             objects.put(key, path)
             path.unlink()
