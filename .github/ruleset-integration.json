@@ -21,9 +21,6 @@
             "context": "integration"
           },
           {
-            "context": "worker"
-          },
-          {
             "context": "oracle"
           }
         ]

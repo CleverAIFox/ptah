@@ -13,12 +13,12 @@ def test_command_is_required(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage: ptah" in capsys.readouterr().err
 
 
-def test_add_needs_files(capsys: pytest.CaptureFixture[str]) -> None:
-    """넣기는 고른 파일을 받는다. 폴더를 찾아 읽지 않는다."""
-    with pytest.raises(SystemExit) as stop:
-        main(["add"])
-    assert stop.value.code == 2
-    assert "파일" in capsys.readouterr().err
+def test_cloudflare_commands_are_gone(capsys: pytest.CaptureFixture[str]) -> None:
+    """옛 Cloudflare 길의 명령은 없다. 곡은 앱 화면에서 넣는다(ADR-0013)."""
+    for gone in ("up", "add", "lyrics", "mp3", "run", "export", "changes", "label"):
+        with pytest.raises(SystemExit):
+            main([gone])
+        assert "invalid choice" in capsys.readouterr().err
 
 
 def test_folders_command_is_gone(capsys: pytest.CaptureFixture[str]) -> None:
@@ -28,9 +28,18 @@ def test_folders_command_is_gone(capsys: pytest.CaptureFixture[str]) -> None:
     assert "invalid choice" in capsys.readouterr().err
 
 
-def test_offline_command_says_so_and_stops(capsys: pytest.CaptureFixture[str]) -> None:
+def test_offline_command_says_so_and_stops(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """인터넷이 없으면 까닭을 한 줄로 보이고 1로 끝난다. 예외를 쏟지 않는다."""
-    assert main(["unverified"]) == 1  # 시험의 PTAH_URL은 아무도 듣지 않는 자리다
+    from ptah import cli
+    from ptah.oracle import Offline
+
+    def offline() -> None:
+        raise Offline
+
+    monkeypatch.setattr(cli, "open_library", offline)
+    assert main(["unverified"]) == 1
     assert capsys.readouterr().out == "✕ 인터넷에 연결되지 않았어요\n"
 
 

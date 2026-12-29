@@ -6,7 +6,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from ptah import app, cli, gemma, server
+from ptah import app, gemma, server
 from ptah.oracle import Offline
 
 
@@ -98,13 +98,6 @@ def test_stop_now_stops_between_songs_and_unloads(side, monkeypatch):
     assert side.stop.is_set() and called == ["내림"]
     job.code = 1  # 명령이 곡 사이에서 멈춘다
     assert side.view.destroyed.wait(2)
-
-
-def test_stop_flag_stops_the_command_loop(monkeypatch):
-    monkeypatch.setattr(cli, "STOP", threading.Event())
-    cli.STOP.set()
-    with pytest.raises(KeyboardInterrupt):
-        cli._stop_here()
 
 
 def test_only_one_app(tmp_path):
