@@ -276,8 +276,15 @@ class Library:
             )
         }
 
+    def track_count(self) -> int:
+        """곡 수(지운 곡도). 고아 정리가 DB가 비었는지 본다."""
+        return int(self._rows("SELECT COUNT(*) AS n FROM track")[0]["n"])
+
     def usage(self) -> dict[str, int]:
-        """mp3가 쓰는 양(되돌리기용 옛 mp3와 지운 곡 포함)과 한도."""
+        """DB에 적힌 mp3의 양(되돌리기용 옛 mp3와 지운 곡 포함).
+
+        용량을 막고 알리는 셈은 이것이 아니라 버킷의 실제 목록이다(`space`).
+        """
         row = self._rows(
             """SELECT NVL(SUM(b), 0) AS used, COUNT(*) AS files FROM (
               SELECT mp3_key, MAX(mp3_bytes) AS b FROM (
@@ -291,18 +298,6 @@ class Library:
             "warn": MP3_WARN,
             "block": MP3_BLOCK,
         }
-
-    def room(self, adding: int, pending: int = 0) -> None:
-        """`adding`바이트를 더 올려도 되는지 본다. 올리는 중인 `pending`도 센다.
-
-        Raises:
-            Full: 한도를 넘는다.
-        """
-        used = self.usage()["bytes"]
-        if used + pending + adding > MP3_BLOCK:
-            raise Full(
-                f"보관함이 {MP3_BLOCK / GB:.1f}GB를 넘어요. 곡을 지운 뒤 다시 해 주세요"
-            )
 
     # ── 넣기
     def add(self, songs: Sequence[NewSong]) -> list[int]:

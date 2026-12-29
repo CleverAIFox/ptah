@@ -47,6 +47,10 @@ export type Status = {
 	db?: { bytes: number; warn: number };
 	backup?: { pending: boolean; last: string | null; warn: string | null };
 	undo?: { id: number; kind: string; songs: number } | null;
+	/** 고아 정리가 지우지 않고 알린 것, 버킷에 없는 mp3 */
+	alerts?: string[];
+	/** 켠 뒤 Object Storage 요청 수(무료 한도를 잰다) */
+	requests?: { all: number; list: number };
 	/** 끝나지 않은 노래 추가 */
 	pending?: string[];
 };

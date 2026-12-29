@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,7 @@ class Objects(Protocol):
     """mp3를 두는 곳."""
 
     requests: int
+    list_requests: int
 
     def put(self, key: str, path: Path) -> int:
         """파일을 올린다. 내용의 sha256이 `key`와 같아야 한다. 크기를 돌려준다."""
@@ -75,6 +77,14 @@ class Objects(Protocol):
 
     def list(self) -> dict[str, int]:
         """있는 파일과 크기."""
+        ...
+
+    def list_times(self) -> dict[str, tuple[int, float]]:
+        """있는 파일과 (크기, 만든 때의 유닉스 초)."""
+        ...
+
+    def abort_uploads(self, older_than: float) -> int:
+        """`older_than`초보다 오래된 덜 끝난 나눠 올리기를 치운다. 치운 수."""
         ...
 
 
@@ -106,6 +116,7 @@ class DirObjects:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.requests = 0
+        self.list_requests = 0
         root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -168,12 +179,27 @@ class DirObjects:
 
     def list(self) -> dict[str, int]:
         """있는 파일과 크기(Objects.list)."""
+        return {k: size for k, (size, _) in self.list_times().items()}
+
+    def list_times(self) -> dict[str, tuple[int, float]]:
+        """있는 파일과 크기, 만든 때(Objects.list_times)."""
         self.requests += 1
-        return {
-            p.name: p.stat().st_size
-            for p in self.root.iterdir()
-            if p.is_file() and len(p.name) == 64
-        }
+        self.list_requests += 1
+        out: dict[str, tuple[int, float]] = {}
+        for p in self.root.iterdir():
+            if p.is_file() and len(p.name) == 64:
+                st = p.stat()
+                out[p.name] = (st.st_size, st.st_mtime)
+        return out
+
+    def abort_uploads(self, older_than: float) -> int:
+        """덜 끝난 올리기(.part)를 치운다(Objects.abort_uploads)."""
+        now, n = time.time(), 0
+        for p in self.root.glob("*.part"):
+            if now - p.stat().st_mtime > older_than:
+                p.unlink(missing_ok=True)
+                n += 1
+        return n
 
 
 def oci_config() -> dict[str, Any]:
@@ -209,6 +235,7 @@ class OciObjects:
         self._ns = self._config["namespace"]
         self._bucket = self._config["bucket"]
         self.requests = 0
+        self.list_requests = 0  # 무료 한도(달마다 요청 5만 번)를 재려고 따로 센다
 
     def _error(self, e: Exception) -> ObjectProblem:
         import oci
@@ -315,27 +342,59 @@ class OciObjects:
 
     def list(self) -> dict[str, int]:
         """있는 파일과 크기(Objects.list)."""
-        found: dict[str, int] = {}
+        return {k: size for k, (size, _) in self.list_times().items()}
+
+    def list_times(self) -> dict[str, tuple[int, float]]:
+        """있는 파일과 크기, 만든 때(Objects.list_times). 1,000개에 요청 하나."""
+        found: dict[str, tuple[int, float]] = {}
         start = None
         while True:
             self.requests += 1
+            self.list_requests += 1
             try:
                 page: Any = self._client.list_objects(
                     self._ns,
                     self._bucket,
                     prefix=PREFIX,
                     start=start,
-                    fields="size",
+                    fields="size,timeCreated",
                     limit=1000,
                 )
                 page: Any = page.data
             except Exception as e:
                 raise self._error(e) from e
             for o in page.objects:
-                found[o.name.removeprefix(PREFIX)] = int(o.size)
+                made = o.time_created.timestamp() if o.time_created else 0.0
+                found[o.name.removeprefix(PREFIX)] = (int(o.size), made)
             start = page.next_start_with
             if not start:
                 return found
+
+    def abort_uploads(self, older_than: float) -> int:
+        """덜 끝난 나눠 올리기를 치운다(Objects.abort_uploads)."""
+        now, n, page = time.time(), 0, None
+        while True:
+            self.requests += 1
+            self.list_requests += 1
+            try:
+                got: Any = self._client.list_multipart_uploads(
+                    self._ns, self._bucket, limit=1000, page=page
+                )
+            except Exception as e:
+                raise self._error(e) from e
+            for u in got.data:
+                if now - u.time_created.timestamp() > older_than:
+                    self.requests += 1
+                    try:
+                        self._client.abort_multipart_upload(
+                            self._ns, self._bucket, u.object, u.upload_id
+                        )
+                    except Exception as e:
+                        raise self._error(e) from e
+                    n += 1
+            page = got.headers.get("opc-next-page")
+            if not page:
+                return n
 
 
 def _stream(response: Any) -> Iterator[bytes]:

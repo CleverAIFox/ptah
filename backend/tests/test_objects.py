@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -52,3 +53,72 @@ def test_delete_and_requests(tmp_path: Path) -> None:
     o.delete([key, "0" * 64])
     assert o.list() == {}
     assert o.requests == 4  # put, delete 둘, list
+
+
+def _oci_with(client: object) -> object:
+    """진짜 오라클에 붙지 않는 OciObjects(가짜 클라이언트)."""
+    from ptah.objects import OciObjects
+
+    o = OciObjects.__new__(OciObjects)
+    o._client = client  # type: ignore[attr-defined]
+    o._ns, o._bucket = "ns", "b"  # type: ignore[attr-defined]
+    o.requests = o.list_requests = 0
+    return o
+
+
+def test_oci_listing_pages_and_times() -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace as NS
+
+    from ptah.objects import PREFIX
+
+    when = datetime(2026, 12, 1, tzinfo=UTC)
+    pages = {
+        None: NS(
+            objects=[NS(name=PREFIX + "a" * 64, size=5, time_created=when)],
+            next_start_with="x",
+        ),
+        "x": NS(
+            objects=[NS(name=PREFIX + "b" * 64, size=7, time_created=when)],
+            next_start_with=None,
+        ),
+    }
+    seen: list[str] = []
+
+    class Client:
+        def list_objects(self, ns, bucket, prefix, start, fields, limit):  # noqa: ANN001, ANN202, PLR0913
+            seen.append(fields)
+            return NS(data=pages[start])
+
+    o: Any = _oci_with(Client())
+    got = o.list_times()
+    assert got == {"a" * 64: (5, when.timestamp()), "b" * 64: (7, when.timestamp())}
+    assert o.list() == {"a" * 64: 5, "b" * 64: 7}
+    assert o.list_requests == 4 and seen[0] == "size,timeCreated"  # 1,000개에 하나
+
+
+def test_oci_aborts_only_old_multipart_uploads() -> None:
+    import time
+    from datetime import UTC, datetime
+    from types import SimpleNamespace as NS
+
+    now = time.time()
+    old = NS(
+        object="o1",
+        upload_id="u1",
+        time_created=datetime.fromtimestamp(now - 2 * 86400, UTC),
+    )
+    new = NS(
+        object="o2", upload_id="u2", time_created=datetime.fromtimestamp(now - 60, UTC)
+    )
+    aborted: list[str] = []
+
+    class Client:
+        def list_multipart_uploads(self, ns, bucket, limit, page):  # noqa: ANN001, ANN202
+            return NS(data=[old, new], headers={})
+
+        def abort_multipart_upload(self, ns, bucket, name, upload_id):  # noqa: ANN001, ANN202
+            aborted.append(upload_id)
+
+    o: Any = _oci_with(Client())
+    assert o.abort_uploads(86400) == 1 and aborted == ["u1"]

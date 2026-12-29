@@ -467,6 +467,7 @@ function Side(props: SideProps) {
 			status.db.bytes >= status.db.warn &&
 			`보관함 DB가 ${gb(status.db.bytes)}예요`,
 		status.backup?.warn,
+		...(status.alerts ?? []),
 	].filter((w): w is string => typeof w === "string" && w !== "");
 	return (
 		<Sidebar>

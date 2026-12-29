@@ -28,10 +28,10 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import jobs, mp3
+from . import jobs, mp3, space
 from .finish import fingerprint
 from .ingest import mp3_seconds
-from .library import Change, EditRow, Library, Mp3, Refused, Undone
+from .library import Change, EditRow, Full, Library, Mp3, Refused, Undone
 from .lyrics import normalize
 from .objects import Objects, sha256_file
 
@@ -315,7 +315,6 @@ def _edit(
             raise EditProblem("없는 곡이 있어요")
         rows.append(row)
     try:
-        lib.room(sum(int(r["mp3_bytes"]) for r in rows))
         made: dict[int, _Made] = {}
         with ThreadPoolExecutor(AT_ONCE) as pool:
             futures = {
@@ -326,8 +325,12 @@ def _edit(
                 made[track_id] = f.result()  # 하나라도 실패하면 여기서 던진다
                 progress(n, len(rows) * 2)
         new = [m for m in made.values() if m.path is not None]
-        record["uploading"] = sorted({m.mp3.key for m in new})
-        work.save(record)  # 올리기 전에 이름을 적는다
+        sizes = {m.mp3.key: m.mp3.size for m in new}
+        if sizes:  # 올릴 것이 없으면 목록도 읽지 않는다(요청을 아낀다)
+            space.room(objects, sizes, where.jobs_dir, work.id)  # 버킷의 실제 목록
+        record["uploading"] = sorted(sizes)
+        record["upload_bytes"] = sizes
+        work.save(record)  # 올리기 전에 이름과 크기를 적는다
 
         def put(m: _Made) -> int:
             assert m.path is not None
@@ -339,7 +342,7 @@ def _edit(
     except Exception as e:  # 저장 전: 취소한다
         _drop(lib, objects, where, work.id, record["uploading"])
         work.finish()
-        if isinstance(e, Refused | EditProblem):
+        if isinstance(e, Refused | EditProblem | Full):
             raise EditProblem(str(e)) from e
         raise
     record["step"] = "저장"

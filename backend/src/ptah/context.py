@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import archive, backup, edits, jobs
+from . import archive, backup, edits, jobs, space
 from .library import Library
 from .objects import Objects
 
@@ -192,6 +192,17 @@ class Context:
         self.where = where or edits.Where()
         self.art = ArtCache()
         self.backups = Backups(self._back_up, quiet)
+        self.alerts: list[str] = []  # 고아 정리가 지우지 않고 알린 것
+        self._listing: dict[str, int] | None = None  # 버킷 목록(바뀌면 다시 읽는다)
+        self._listing_lock = threading.Lock()
+
+    def usage(self) -> dict[str, int]:
+        """쓰는 양. 버킷의 실제 목록으로 센다. 목록은 바뀐 뒤에만 다시 읽는다."""
+        with self._listing_lock:
+            if self._listing is None:
+                self._listing = self.objects.list()
+            listing = self._listing
+        return space.view(listing, self.where.jobs_dir)
 
     def _back_up(self) -> str:
         """백업하고, 그 전에 저장을 마친 일의 기록을 지운다."""
@@ -204,13 +215,15 @@ class Context:
         """보관함이 바뀌었다."""
         if art:
             self.art.forget()
+        with self._listing_lock:
+            self._listing = None
         self.backups.changed()
 
     def on_open(self, where: edits.Where | None = None) -> None:
         """앱을 열 때 한 번.
 
         덜 끝난 수정·삭제·되돌리기를 끝내고, 기록 없는 작업 폴더를 치우고,
-        7일이 지난 것을 치우고, 하루 한 번 백업을 본다.
+        7일이 지난 것과 고아 객체를 치우고, 하루 한 번 백업을 본다.
         """
         if where is not None:
             self.where = where
@@ -225,6 +238,14 @@ class Context:
                 self.changed()
         except Exception as e:  # noqa: BLE001 - 열기를 막지 않는다
             log.warning("정리 실패: %s", e)
+        try:
+            done = space.tidy(self.lib, self.objects, self.where.jobs_dir)
+            self.alerts = done.alerts
+            if done.deleted or done.aborted:
+                with self._listing_lock:
+                    self._listing = None
+        except Exception as e:  # noqa: BLE001 - 열기를 막지 않는다
+            log.warning("고아 정리 실패: %s", e)
         try:
             self.backups.state.problems = daily_check(
                 self.bucket, jobs.STATE / "backup-checked"

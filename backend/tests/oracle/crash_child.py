@@ -130,7 +130,8 @@ def back_up() -> None:
 scenario = args["scenario"]
 if args["phase"] == "do":
     if scenario == "add":
-        batch.run(picked(root / "in").plan(), tools)
+        folders = sorted(d for d in (root / "in").rglob("*") if d.is_dir())
+        batch.run(picked(root / "in", *folders).plan(), tools)
     elif scenario == "edit":
         edits.edit(lib, objects, args["ids"], Change(artist="새가수"), where=where)
         back_up()
