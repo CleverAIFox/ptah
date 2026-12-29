@@ -238,7 +238,8 @@ def write(
     name = f"manifests/{stamp}.json"
     body = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=1).encode()
     bucket.put([(body, name)])
-    prune(bucket, keep)
+    # 목록은 늦게 보일 수 있다(허깅페이스). 방금 올린 manifest는 목록과 상관없이 지킨다
+    prune(bucket, keep, fresh={name: manifest})
     return name
 
 
@@ -246,13 +247,22 @@ def _manifests(bucket: Bucket) -> list[str]:
     return sorted(p for p in bucket.list("manifests/") if p.endswith(".json"))
 
 
-def prune(bucket: Bucket, keep: int = KEEP) -> list[str]:
-    """최근 keep개만 남기고, 남은 manifest가 가리키지 않는 표와 파일을 지운다."""
-    names = _manifests(bucket)
+def prune(
+    bucket: Bucket, keep: int = KEEP, fresh: Mapping[str, dict[str, Any]] | None = None
+) -> list[str]:
+    """최근 keep개만 남기고, 남은 manifest가 가리키지 않는 표와 파일을 지운다.
+
+    `fresh`는 방금 올린 manifest(경로와 내용)다. 버킷의 목록에 아직 보이지 않아도
+    있는 것으로 센다. 목록이 늦게 보이는 저장소에서 방금 올린 표와 파일을 지우지 않는다.
+    """
+    fresh = dict(fresh or {})
+    names = sorted(set(_manifests(bucket)) | set(fresh))
     gone = names[:-keep] if len(names) > keep else []
     if gone:
-        bucket.delete(gone)
-    kept = [json.loads(bucket.get(n)) for n in names[-keep:]]
+        bucket.delete([n for n in gone if n not in fresh])
+    kept = [
+        fresh[n] if n in fresh else json.loads(bucket.get(n)) for n in names[-keep:]
+    ]
     used_files = {f"files/{k}" for m in kept for k in m["files"]}
     used_tables = {t["path"] for m in kept for t in m["tables"].values()}
     extra = [p for p in bucket.list("files/") if p not in used_files]
