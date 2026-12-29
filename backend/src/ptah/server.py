@@ -36,7 +36,7 @@ from .layout import LAYOUT_VERSION, space
 from .library import DB_WARN, Change, EditRow, LibraryProblem
 from .lyrics import RULE_VERSION
 from .objects import ObjectProblem
-from .oracle import WAKING, Asleep, Offline
+from .oracle import WAKING, Asleep, Offline, is_offline
 from .polish import CHECK_VERSION, POLISH_VERSION
 
 HOST = "127.0.0.1"
@@ -431,6 +431,10 @@ def create_app(
         except FileNotFoundError as e:
             log.warning("파일 없음: %s", e)
             raise HTTPException(400, FILE_MISSING) from e
+        except Exception as e:
+            if is_offline(e):  # 풀의 연결이 끊긴 채였다
+                raise Offline() from e
+            raise
 
     # ── 상태
     measured: dict[str, float] = {"at": -1e9, "bytes": 0}
@@ -1033,9 +1037,13 @@ def create_app(
                 log.exception("파일 없음")
                 job.message = FILE_MISSING
                 job.code = 1
-            except Exception:
-                log.exception("%s 중 예상하지 못한 오류", name)
-                job.message = UNEXPECTED
+            except Exception as e:
+                if is_offline(e):
+                    log.warning("%s 중 인터넷이 끊김", name)
+                    job.message = OFFLINE
+                else:
+                    log.exception("%s 중 예상하지 못한 오류", name)
+                    job.message = UNEXPECTED
                 job.code = 1
 
         threading.Thread(target=work, daemon=True).start()
