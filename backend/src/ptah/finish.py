@@ -13,7 +13,8 @@ from . import jobs, mp3
 from .cloud import Store, step
 
 # 태그를 쓰는 방법을 바꾸면 1 올린다. 오르면 모든 완성본을 다시 쓴다
-MP3_VERSION = 1
+# 2: 인코더 이름표 통일과 그 11바이트를 0으로 보는 소리 지문(ADR-0014)
+MP3_VERSION = 2
 
 
 @dataclass(frozen=True)

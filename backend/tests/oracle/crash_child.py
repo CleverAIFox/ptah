@@ -5,7 +5,7 @@
 `recover`는 앱을 다시 켠 것처럼 덜 끝난 일을 끝낸다.
 
 바깥 쓰기·지우기: Object Storage에 올리기·지우기, 허깅페이스 백업에 올리기·지우기,
-DB 커밋(add, edit, delete, undo), 원본 파일 지우기.
+DB 커밋(add, edit, delete, undo, renew_mp3), 원본 파일 지우기.
 
 mp3 바꾸기(replace)는 저장 뒤 백업, 대조, 고른 파일 지우기까지 한 번에 한다.
 
@@ -26,7 +26,7 @@ from pathlib import Path
 import oracledb
 from fakes import picked, spelling
 
-from ptah import archive, backup, batch, edits, jobs
+from ptah import archive, backup, batch, edits, jobs, renew
 from ptah.library import Change, Library
 from ptah.objects import DirObjects
 
@@ -93,7 +93,7 @@ batch._remove = guard_remove(batch._remove)
 for cls, names in (
     (DirObjects, ("put", "delete")),
     (backup.DirBucket, ("put", "delete")),
-    (Library, ("add", "edit", "delete", "undo")),
+    (Library, ("add", "edit", "delete", "undo", "renew_mp3")),
 ):
     for name in names:
         hook(cls, name)
@@ -229,6 +229,8 @@ if args["phase"] == "do":
             new_mp3=new,
             bucket=bucket,
         )
+    elif scenario == "renew":  # 이미 있는 곡을 지금 규칙으로 다시 만든다
+        renew.run(lib, objects, bucket, where)
     elif scenario == "delete":
         edits.delete(lib, args["ids"], where)
         back_up()
@@ -242,6 +244,8 @@ else:  # 다시 켰다
     waiting = edits.recover(lib, objects, where, bucket)
     for id in batch.pending(where.jobs_dir):
         batch.resume(id, tools)  # 사용자가 "계속"을 누른다
+    if jobs.unfinished(renew.KIND, where.jobs_dir):
+        renew.run(lib, objects, bucket, where)  # 다시 돌리면 잇는다
     if waiting:
         back_up()
 (root / "points.txt").write_text(str(points["n"]))

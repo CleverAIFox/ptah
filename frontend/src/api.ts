@@ -98,6 +98,8 @@ export type Planned = {
 	lyrics: string | null;
 	art: string | null;
 	mp3Seconds: number | null;
+	/** 320kbps가 아니면 실제 값("192kbps예요"). 막지 않는다 */
+	quality?: string | null;
 	exists: boolean;
 	problems: string[];
 };
@@ -123,7 +125,11 @@ export type Change = {
 };
 
 /** 수정 창에서 고른 새 mp3 */
-export type NewMp3 = { name: string; seconds: number | null };
+export type NewMp3 = {
+	name: string;
+	seconds: number | null;
+	quality?: string | null;
+};
 
 export type OneSong = {
 	title: string;

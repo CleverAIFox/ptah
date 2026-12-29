@@ -526,10 +526,38 @@ def test_plan_view_matches_the_screen(tmp_path):
         "lyrics": "말랑바위.txt",
         "art": "은빛서랍.jpg",
         "mp3Seconds": 200.0,
+        "quality": None,  # 320kbps
         "exists": True,
         "problems": [],
     }
     assert got["refused"] == [] and got["version"] == b.version
+
+
+def test_plan_shows_bitrate_below_320_without_blocking(tmp_path):
+    """320kbps가 아니면 실제 값을 보인다. 막지 않는다(ADR-0014 음질 알림)."""
+    import subprocess
+
+    write_list(tmp_path / "목록.txt", made_up(tmp_path))
+    mp3 = tmp_path / "토끼구름-말랑바위.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=200",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            str(mp3),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    plan = basket(tmp_path).plan()
+    assert plan.ready and plan.songs[0].view()["quality"] == "192kbps예요"
 
 
 # ── 읽을 수 없는 파일

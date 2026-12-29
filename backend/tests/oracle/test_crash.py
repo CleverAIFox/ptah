@@ -110,7 +110,12 @@ def _start(
     where = edits.Where(root / "jobs", root / "work", lambda _s: None)
     src = root / "src"
     src.mkdir()
-    ids = lib.add([made(objects, src, t, "갑") for t in ("가", "나")])
+    if scenario == "renew":
+        from .test_renew import old_song
+
+        ids = lib.add([old_song(objects, src, t, "lavc") for t in ("가", "나")])
+    else:
+        ids = lib.add([made(objects, src, t, "갑") for t in ("가", "나")])
     shutil.rmtree(src)
     _back_up(lib, objects, bucket, where)
     args["ids"] = ids
@@ -169,7 +174,9 @@ def _state(root: Path, lib: Library) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("scenario", ["add", "edit", "replace", "delete", "undo"])
+@pytest.mark.parametrize(
+    "scenario", ["add", "edit", "replace", "delete", "undo", "renew"]
+)
 def test_killed_anywhere_ends_like_one_go(
     scenario: str, lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
 ) -> None:

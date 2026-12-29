@@ -66,7 +66,11 @@ function serve() {
 			if (path === "/api/songs") return json(songs);
 			if (path === "/api/edit/mp3") return json(null);
 			if (path === "/api/edit/mp3/pick")
-				return json({ name: "새 녹음.mp3", seconds: 200 });
+				return json({
+					name: "새 녹음.mp3",
+					seconds: 200,
+					quality: "192kbps예요",
+				});
 			if (path === "/api/edit") return json({ command: "수정" });
 			if (path === "/api/playlists")
 				return json([{ id: 9, name: "출근길", tracks: [2] }]);
@@ -230,6 +234,7 @@ describe("보관함", () => {
 		);
 		fireEvent.click(within(dialog).getByText("파일 고르기"));
 		expect(await within(dialog).findByText("새 녹음.mp3")).toBeTruthy();
+		expect(within(dialog).getByText("192kbps예요")).toBeTruthy();
 		fireEvent.click(within(dialog).getByText("저장"));
 		await waitFor(() =>
 			expect(calls.find((c) => c.path === "/api/edit")?.body).toEqual({
@@ -264,6 +269,7 @@ describe("노래 추가", () => {
 					lyrics: null,
 					art: null,
 					mp3Seconds: 221,
+					quality: "평균 192kbps예요(VBR)",
 					exists: false,
 					problems: ["가사가 없어요"],
 				},
@@ -282,6 +288,7 @@ describe("노래 추가", () => {
 			await screen.findByText("앨범아트, 가사 파일이 아직 없어요"),
 		).toBeTruthy();
 		expect(screen.getByText("1곡 추가").closest("button")?.disabled).toBe(true);
+		expect(screen.getByText("평균 192kbps예요(VBR)")).toBeTruthy(); // 음질은 알리기만
 		fireEvent.click(screen.getByText("제외"));
 		await waitFor(() =>
 			expect(calls.find((c) => c.path === "/api/ingest/remove")?.body).toEqual({

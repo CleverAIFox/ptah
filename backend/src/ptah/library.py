@@ -267,6 +267,31 @@ class Library:
         }
         return {v for k, v in wanted.items() if k in keys}
 
+    def renew_mp3(self, made: dict[int, tuple[str, Mp3]]) -> None:
+        """완성본만 새것으로 바꾼다(한 트랜잭션). 되돌리기 목록에 넣지 않고 도장은 둔다.
+
+        `made`는 곡 번호 → (지금 mp3 이름, 새 mp3). 그사이 mp3가 바뀐 곡이 있으면 거절.
+        """
+        with self._tx() as cur:
+            for track_id, (old, m) in made.items():
+                cur.execute(
+                    """UPDATE track SET mp3_key = :k, mp3_bytes = :b, mp3_ms = :ms,
+                         mp3_tags = :t, sound_sha256 = :s
+                       WHERE track_id = :id AND mp3_key = :old
+                         AND deleted_at IS NULL""",
+                    {
+                        "k": m.key,
+                        "b": m.size,
+                        "ms": m.ms,
+                        "t": m.tags,
+                        "s": m.sound,
+                        "id": track_id,
+                        "old": old,
+                    },
+                )
+                if cur.rowcount != 1:
+                    raise Refused("그사이 바뀐 곡이 있어요")
+
     def mp3_keys(self) -> set[str]:
         """어느 곡이나 되돌리기 기록이 가리키는 mp3 이름 전부."""
         return {
