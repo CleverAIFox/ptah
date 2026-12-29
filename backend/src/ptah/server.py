@@ -439,7 +439,13 @@ def create_app(
                 **out,
                 **counts,
                 "review": len(_unsure(c)),
-                "usage": c.lib.usage(),
+                "usage": c.usage(),
+                "alerts": c.alerts,
+                # 무료 한도(달마다 요청 5만 번)를 재려고 켠 뒤의 요청 수를 보인다
+                "requests": {
+                    "all": c.objects.requests,
+                    "list": c.objects.list_requests,
+                },
                 "db": {"bytes": db_size(c), "warn": DB_WARN},
                 "backup": c.backups.view(),
                 "undo": None

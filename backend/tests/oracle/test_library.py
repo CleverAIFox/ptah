@@ -7,7 +7,6 @@ import hashlib
 import oracledb
 import pytest
 
-from ptah import library
 from ptah.library import Change, EditRow, Library, Mp3, NewSong, Refused
 
 from .conftest import OWNER
@@ -262,13 +261,6 @@ def test_playlists(lib: Library) -> None:
         lib.set_playlist(p, [a, a])
     lib.drop_playlist(p)
     assert lib.playlists() == []
-
-
-def test_room(lib: Library) -> None:
-    add(lib, song(mp3=mp3("큰", size=19_000_000_000)))
-    lib.room(800_000_000)
-    with pytest.raises(library.Full):
-        lib.room(800_000_000, pending=200_000_000)
 
 
 def test_verify_all_or_nothing(lib: Library) -> None:

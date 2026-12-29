@@ -178,6 +178,14 @@ describe("보관함", () => {
 		render(<App />);
 		expect(await screen.findByText(/mp3가 19.2GB예요/)).toBeTruthy();
 	});
+	it("정리가 알린 것을 보인다", async () => {
+		status = {
+			...READY,
+			alerts: ["보관함에 없는 mp3가 1개 있어요. 백업에서 되살려야 해요"],
+		};
+		render(<App />);
+		expect(await screen.findByText(/보관함에 없는 mp3가 1개/)).toBeTruthy();
+	});
 });
 
 describe("노래 추가", () => {

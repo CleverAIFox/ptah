@@ -57,18 +57,30 @@ def _child(args: dict[str, Any]) -> int:
 
 
 def _originals(folder: Path) -> None:
-    """곡 둘: 맞춤법을 고칠 곡과 연주곡. 짝 파일(._)도 둔다."""
-    folder.mkdir(parents=True)
+    """곡 둘(맞춤법을 고칠 곡과 연주곡)을 폴더 셋에 나눠 둔다. 맥의 찌꺼기도 둔다."""
+    songs, words, arts = folder / "노래", folder / "가사", folder / "앨범아트"
+    for d in (songs, words, arts):
+        d.mkdir(parents=True)
+        (d / ".DS_Store").write_bytes(b"finder")
+        (folder / f"._{d.name}").write_bytes(b"apple double")  # 폴더의 짝
     (folder / "list.txt").write_text(
         "가곡/갑가수//가 앨범///3:00\n나곡/을가수//나 앨범///2:00\n", encoding="utf-8"
     )
-    (folder / "갑가수-가곡.mp3").write_bytes(fake_mp3(180))
-    (folder / "가곡.txt").write_text("웬지 좋아\n그래", encoding="utf-8")
-    (folder / "가 앨범.jfif").write_bytes(JPEG)
-    (folder / "을가수-나곡.mp3").write_bytes(fake_mp3(120))
-    (folder / "나곡.txt").write_text("", encoding="utf-8")  # 연주곡
-    (folder / "나 앨범.jfif").write_bytes(JPEG + b"2")
-    (folder / "._갑가수-가곡.mp3").write_bytes(b"apple double")
+    (songs / "갑가수-가곡.mp3").write_bytes(fake_mp3(180))
+    (songs / "._갑가수-가곡.mp3").write_bytes(b"apple double")
+    (songs / "._.DS_Store").write_bytes(b"apple double")
+    (songs / "을가수-나곡.mp3").write_bytes(fake_mp3(120))
+    (words / "가곡.txt").write_text("웬지 좋아\n그래", encoding="utf-8")
+    (words / "나곡.txt").write_text("", encoding="utf-8")  # 연주곡
+    (arts / "가 앨범.jfif").write_bytes(JPEG)
+    (arts / "나 앨범.jfif").write_bytes(JPEG + b"2")
+    (arts / "._사라진 그림.jfif").write_bytes(b"apple double")  # 짝을 잃은 것
+
+
+def _picked(folder: Path):  # noqa: ANN202
+    from fakes import picked
+
+    return picked(folder, *sorted(d for d in folder.rglob("*") if d.is_dir()))
 
 
 def _back_up(
@@ -131,7 +143,7 @@ def _state(root: Path, lib: Library) -> dict[str, Any]:
     def tree(p: Path) -> list[str]:
         if not p.exists():
             return []
-        return sorted(str(f.relative_to(p)) for f in p.rglob("*") if f.is_file())
+        return sorted(str(f.relative_to(p)) for f in p.rglob("*"))  # 폴더도
 
     return {
         "db": {t: _rows(rows) for t, rows in lib.dump().items()},
@@ -143,7 +155,7 @@ def _state(root: Path, lib: Library) -> dict[str, Any]:
             for p in [*bucket.list("files/"), *bucket.list("tables/")]
             if p not in used
         ),
-        "originals": tree(root / "in"),
+        "originals": tree(root / "in") if (root / "in").exists() else ["없음"],
         "records": tree(root / "jobs"),
         "work": tree(root / "work"),
         "violations": (root / "violations.txt").read_text().splitlines()
@@ -162,6 +174,8 @@ def test_killed_anywhere_ends_like_one_go(
     points = int((root / "points.txt").read_text())
     want = _state(root, lib)
     assert want["records"] == [] and want["work"] == []  # 한 번에 끝내도 흔적이 없다
+    if scenario == "add":
+        assert want["originals"] == ["없음"]  # 찌꺼기, 빈 폴더, 폴더의 짝까지 지웠다
     assert want["backup_leftovers"] == [] and want["violations"] == []
     assert points >= 2
     for k in range(1, points + 1):
@@ -234,18 +248,16 @@ def test_add_save_trouble_ends_like_one_go(
 ) -> None:
     """커밋 뒤 답을 잃으면 DB에 물어 이어 가고(전에는 "취소했어요" 뒤 "이미 있어요"만
     되풀이), 커밋되지 않았으면 다시 저장한다. 어느 쪽이든 끝까지 간다."""
-    from fakes import picked
-
     from ptah import batch
 
     root = tmp_path / "r"
     _start("add", root, lib, oracle_owner)
     trouble(lib, "add")
-    state = batch.run(picked(root / "in").plan(), _tools(lib, root))
+    state = batch.run(_picked(root / "in").plan(), _tools(lib, root))
     assert state.step == 7
     got = _state(root, lib)
     assert len(got["db"]["track"]) == 2 and len(got["mp3"]) == 2
-    assert got["originals"] == [] and got["records"] == [] and got["work"] == []
+    assert got["originals"] == ["없음"] and got["records"] == [] and got["work"] == []
 
 
 @pytest.mark.parametrize("trouble", [_answer_lost, _not_committed])

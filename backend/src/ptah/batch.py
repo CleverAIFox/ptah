@@ -25,18 +25,21 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import archive, backup, edits, jobs, mp3
+from . import space as capacity
 from .finish import fingerprint
 from .ingest import LENGTH_LIMIT_SEC, Plan, Planned, mp3_seconds
 from .judge import Judge, undo
 from .layout import space
-from .library import EditRow, Library, Mp3, NewSong, Refused
+from .library import EditRow, Full, Library, Mp3, NewSong, Refused
 from .lyrics import normalize
 from .objects import Objects, sha256_file
 from .polish import Ask, NotPolished, polish
@@ -136,7 +139,9 @@ class State:
     made: list[Made] = field(default_factory=list)
     track_ids: list[int] = field(default_factory=list)
     uploading: list[str] = field(default_factory=list)  # 올리기 전에 적은 mp3 이름
+    upload_bytes: dict[str, int] = field(default_factory=dict)  # 그 크기(용량 셈)
     saving: bool = False  # DB에 쓰기 시작했다. 다시 켜면 먼저 DB에 묻는다
+    folders: list[str] = field(default_factory=list)  # 고른 파일이 있던 폴더(1단계)
     left: list[str] = field(default_factory=list)  # 7단계에서 지우지 못한 것
     problems: list[str] = field(default_factory=list)
 
@@ -202,6 +207,8 @@ def take(plan: Plan, work: jobs.Work, tools: Tools) -> State:
             state.inputs.append(Input(str(path), path.stat().st_size, _sha(path)))
         except OSError as e:
             raise BatchProblem(1, f"파일을 읽지 못했어요: {path.name}") from e
+    # 폴더 목록은 지금 적는다. 이어 할 때 이미 지운 파일의 폴더도 치우려고
+    state.folders = folders_of([Path(i.path) for i in state.inputs])
     for song in plan.songs:
         e = song.entry
         if e and song.mp3 and song.mp3.path and song.art and song.art.path:
@@ -253,6 +260,7 @@ def inspect(plan: Plan, tools: Tools) -> None:
         if key in names:
             problems.append(f"{label}: 이 묶음에 같은 곡이 두 번 있어요")
         names[key] = 1
+    problems += count_before(plan)
     exists = tools.lib.exists(
         (s.entry.artist, s.entry.title) for s in plan.songs if s.entry
     )
@@ -264,6 +272,63 @@ def inspect(plan: Plan, tools: Tools) -> None:
         raise BatchProblem(
             2, "맞지 않는 곡이 있어 아무것도 저장하지 않았어요", problems
         )
+
+
+def count_before(plan: Plan) -> list[str]:
+    """저장 전에 센다: 곡 정보, 노래, 앨범아트, 가사(연주곡 제외)의 수와 짝.
+
+    곡마다 노래와 가사가 하나씩이고(둘이 한 파일을 나눠 쓰지 않음), 짝이 없는 파일이
+    없어야 한다. 앨범아트는 같은 앨범의 곡끼리 나눠 쓸 수 있다.
+    """
+    songs = plan.songs
+    info = [s for s in songs if s.entry]
+    mp3s = [s.mp3.id for s in songs if s.mp3]
+    arts = [s for s in songs if s.art]
+    lyrics = [s for s in songs if s.lyrics and (s.lyrics.text or s.lyrics.path)]
+    sung = [s for s in lyrics if s.lyrics and s.lyrics.text.strip()]
+    out: list[str] = []
+    n = len(songs)
+    if not (len(info) == len(mp3s) == len(arts) == n):
+        out.append(
+            f"개수가 맞지 않아요: 곡 {n}, 곡 정보 {len(info)}, 노래 {len(mp3s)},"
+            f" 앨범아트 {len(arts)}"
+        )
+    if len(set(mp3s)) != len(mp3s):
+        out.append("노래 파일 하나를 두 곡이 함께 쓰고 있어요")
+    texts = [s.lyrics.id for s in lyrics if s.lyrics]
+    if len(set(texts)) != len(texts):
+        out.append("가사 하나를 두 곡이 함께 쓰고 있어요")
+    if len(lyrics) != n:
+        out.append(f"가사가 빠진 곡이 있어요(곡 {n}, 가사 {len(lyrics)}, 연주곡 포함)")
+    used = {p.id for s in songs for p in (s.mp3, s.art, s.lyrics) if p}
+    loose = sorted(
+        f.name
+        for f in plan.files
+        if f.kind in ("mp3", "art", "lyrics") and f.id not in used
+    )
+    if loose:
+        out.append(f"짝이 없는 파일이 있어요: {', '.join(loose)}")
+    log.info("저장 전 개수: 곡 %d, 가사 %d(연주곡 %d)", n, len(sung), n - len(sung))
+    return out
+
+
+def count_after(tools: Tools, state: State, got: backup.Restored) -> list[str]:
+    """끝날 때 센다: 처음 곡 = 오라클의 곡 = 오라클의 mp3 = 백업의 곡 = 백업의 mp3."""
+    keys = [str(m.mp3["key"]) for m in state.made]
+    n = len(state.made)
+    in_db = len(tools.lib.tracks_by_mp3(keys))
+    listing = tools.objects.list()
+    in_objects = sum(1 for k in keys if k in listing)
+    in_backup = sum(1 for r in got.tables["track"] if r["mp3_key"] in set(keys))
+    files = got.manifest["files"]
+    in_backup_files = sum(1 for k in keys if k in files)
+    counts = [n, in_db, in_objects, in_backup, in_backup_files]
+    if len(set(counts)) == 1:
+        return []
+    return [
+        f"개수가 맞지 않아요: 처음 {n}, 오라클의 곡 {in_db}, 오라클의 mp3 {in_objects},"
+        f" 백업의 곡 {in_backup}, 백업의 mp3 {in_backup_files}"
+    ]
 
 
 # ── 3. 처리
@@ -463,9 +528,11 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
             return _saved(work, state, ids)
     keys = [str(m.mp3["key"]) for m in state.made]
     try:
-        tools.lib.room(sum(int(m.mp3["size"]) for m in state.made))
+        sizes = {str(m.mp3["key"]): int(m.mp3["size"]) for m in state.made}
+        capacity.room(tools.objects, sizes, tools.jobs_dir, work.id)  # 버킷의 실제 목록
         state.uploading = keys
-        _write_state(work, state)  # 올리기 전에 이름을 적는다
+        state.upload_bytes = sizes
+        _write_state(work, state)  # 올리기 전에 이름과 크기를 적는다
         for i, m in enumerate(state.made, 1):
             tools.progress(
                 4, STEPS[3], i - 1, len(state.made), f"{m.artist} - {m.title}"
@@ -488,7 +555,7 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
     except BatchProblem:
         _cancel(work, state, tools)
         raise
-    except Refused as e:
+    except (Refused, Full) as e:
         _cancel(work, state, tools)
         raise BatchProblem(4, str(e)) from e
     except Exception as e:
@@ -601,6 +668,7 @@ def compare(work: jobs.Work, state: State, tools: Tools) -> State:
                 problems.append(f"{name}: {where}에서 mp3를 받지 못했어요")
             finally:
                 check.unlink(missing_ok=True)
+    problems += count_after(tools, state, got)
     if problems:
         state.problems = problems
         _write_state(work, state)
@@ -617,18 +685,134 @@ def _allowed(path: Path) -> bool:
     resolved = path.resolve()
     if resolved in {p.resolve() for p in _protected()}:  # 없는 폴더도 지킨다
         return False
-    return resolved.parent != Path("/Volumes")  # 디스크의 맨 위
+    if os.path.ismount(resolved):  # 디스크의 맨 위(어디에 붙였든)
+        return False
+    return resolved.parent != Path("/Volumes")
+
+
+def _forms(path: Path) -> list[Path]:
+    """같은 이름의 유니코드 모양들(그대로, NFC, NFD, 이름만 NFC·NFD).
+
+    맥의 exFAT은 목록에 이름을 NFD로 보이지만, 지우기는 저장된 모양으로만 된다.
+    윈도에서 옮긴 한글 이름은 NFC로 저장돼 있다.
+    """
+    out: list[Path] = []
+    for p in (
+        path,
+        Path(unicodedata.normalize("NFC", str(path))),
+        Path(unicodedata.normalize("NFD", str(path))),
+        path.with_name(unicodedata.normalize("NFC", path.name)),
+        path.with_name(unicodedata.normalize("NFD", path.name)),
+    ):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _unlink(path: Path) -> None:
+    for p in _forms(path):
+        try:
+            p.unlink()
+            return
+        except FileNotFoundError:
+            continue
+    if path.exists():
+        raise FileNotFoundError(2, "이름의 모양이 달라 지우지 못했어요", str(path))
+
+
+def _rmdir(path: Path) -> None:
+    for p in _forms(path):
+        try:
+            p.rmdir()
+            return
+        except FileNotFoundError:
+            continue
+    if path.exists():
+        raise FileNotFoundError(2, "이름의 모양이 달라 지우지 못했어요", str(path))
 
 
 def _remove(path: Path) -> None:
-    """원본 하나를 지운다(시험이 이 자리에서 프로세스를 끈다)."""
-    path.unlink()
+    """원본 하나를 지운다(시험이 이 자리에서 프로세스를 끈다).
+
+    이미 없으면 지운 것이다. exFAT에서는 파일을 지우면 맥이 ``._<파일>``을 함께 지운다.
+    """
+    _unlink(path)
+
+
+def folders_of(paths: list[Path]) -> list[str]:
+    """고른 파일이 있던 폴더와, 그 폴더들 사이의 폴더(가장 위의 고른 폴더 아래만).
+
+    예: ``넣을 곡/list.txt``와 ``넣을 곡/노래/1집/a.mp3``를 골랐으면 ``노래``도 든다.
+    가장 위의 고른 폴더보다 위로는 올라가지 않는다.
+    """
+    parents = {p.parent for p in paths}
+    out = set(parents)
+    for parent in parents:
+        # 가장 가까운 위의 고른 폴더까지, 그 사이를 모두 넣는다
+        between: list[Path] = []
+        for up in parent.parents:
+            if up in parents:
+                out.update(between)
+                break
+            between.append(up)
+    return sorted(str(p) for p in out)
+
+
+# 고른 파일이 있던 폴더 안에서 지우는 찌꺼기(맥·윈도가 만든 것)
+JUNK = frozenset({".DS_Store", "._.DS_Store", "Thumbs.db", "desktop.ini"})
+
+
+def _junk(folder: Path) -> list[Path]:
+    """폴더의 찌꺼기: JUNK와 짝이 사라진 ``._*``."""
+    out: list[Path] = []
+    for p in folder.iterdir():
+        if not p.is_file():
+            continue
+        if p.name in JUNK or (
+            p.name.startswith("._") and not (folder / p.name[2:]).exists()
+        ):
+            out.append(p)
+    return out
+
+
+def _sweep_folder(folder: Path, notes: list[str]) -> None:
+    """찌꺼기를 지우고, 비었으면 폴더와 그 짝 ``._<폴더>``를 지운다.
+
+    다른 파일이 하나라도 있으면 폴더는 둔다. 숨은 파일만 남았으면 알린다
+    (Finder에서 보이지 않아 빈 폴더로 보인다).
+    """
+    if not folder.is_dir():
+        pair = folder.with_name(f"._{folder.name}")
+        if pair.is_file():  # 폴더는 지웠는데 짝을 지우기 전에 꺼졌다
+            _remove(pair)
+        return
+    for p in _junk(folder):
+        _remove(p)
+    rest = sorted(p.name for p in folder.iterdir())
+    if rest:
+        if all(n.startswith(".") for n in rest):
+            shown = [n for n in rest if not (n.startswith("._") and n[2:] in rest)]
+            notes.append(
+                f"{folder}: 숨은 파일이 남아 폴더를 두었어요({', '.join(shown)})"
+            )
+        return
+    if not _allowed(folder):
+        return
+    _rmdir(folder)
+    pair = folder.with_name(f"._{folder.name}")
+    if pair.is_file():
+        _remove(pair)
 
 
 def clean(work: jobs.Work, state: State, tools: Tools) -> State:
-    """1단계 목록의 파일을 지운다. 바뀐 파일은 두고 알린다. 휴지통에 넣지 않는다."""
+    """1단계 목록의 파일과 짝, 그 폴더의 찌꺼기, 빈 폴더를 지운다. 휴지통에 넣지 않는다.
+
+    바뀐 파일은 두고 알린다. 다 지운 뒤 다시 훑어, 목록의 것이 0개일 때만 끝낸다.
+    지우지 못한 것이 남으면 이름과 까닭을 보이고 기록을 두어 다음에 켤 때 다시 한다.
+    """
+    kept: list[str] = []  # 알릴 것: 고른 뒤 바뀐 파일, 숨은 파일만 남은 폴더
     left: list[str] = []
-    parents: set[Path] = set()
+    changed: set[str] = set()
     for i, item in enumerate(state.inputs, 1):
         path = Path(item.path)
         tools.progress(7, STEPS[6], i - 1, len(state.inputs), path.name)
@@ -636,25 +820,39 @@ def clean(work: jobs.Work, state: State, tools: Tools) -> State:
         try:
             if path.exists():
                 if path.stat().st_size != item.size or _sha(path) != item.sha256:
-                    left.append(f"{path}: 고른 뒤 바뀌어 두었어요")
+                    kept.append(f"{path}: 고른 뒤 바뀌어 두었어요")
+                    changed.add(item.path)
                     continue
                 _remove(path)
             # 지우다 꺼졌다 켜지면 파일은 이미 없다. 짝과 폴더는 그래도 치운다
             if pair.is_file():
                 _remove(pair)
-            parents.add(path.parent)
         except OSError as e:
             left.append(f"{path}: 지우지 못했어요({e.strerror})")
-    for parent in sorted(parents, key=lambda p: len(p.parts), reverse=True):
-        try:
-            rest = [p for p in parent.iterdir() if p.name != ".DS_Store"]
-            if rest or not _allowed(parent):
-                continue
-            (parent / ".DS_Store").unlink(missing_ok=True)
-            parent.rmdir()
-        except OSError as e:
-            left.append(f"{parent}: 폴더를 지우지 못했어요({e.strerror})")
-    state.left = left
+    folders = state.folders or sorted({str(Path(i.path).parent) for i in state.inputs})
+    for last in (False, True):  # 지우는 동안 Finder가 .DS_Store를 다시 만들 수 있다
+        deepest = sorted(map(Path, folders), key=lambda p: len(p.parts), reverse=True)
+        for folder in deepest:
+            try:
+                _sweep_folder(folder, kept if last else [])
+            except OSError as e:
+                if last:
+                    left.append(f"{folder}: 폴더를 지우지 못했어요({e.strerror})")
+    # 다시 훑기: 목록의 것(바뀐 파일은 빼고)과 그 짝이 하나도 없어야 끝이다
+    for item in state.inputs:
+        path = Path(item.path)
+        if item.path in changed:
+            continue
+        for p in (path, path.with_name(f"._{path.name}")):
+            if any(str(p) in m for m in left):
+                break  # 이미 까닭을 적었다
+            if p.exists():
+                left.append(f"{p}: 지웠는데 아직 있어요")
+                break  # 파일이 남았으면 그 짝은 일부러 둔다
+    state.left = kept + left
+    if left:  # 다음에 켤 때 다시 한다
+        _write_state(work, state)
+        return state
     state.step = 7
     work.finish()
     return state
