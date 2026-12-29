@@ -1,6 +1,6 @@
-# 통합 시험: 로컬 Worker(wrangler dev --local)까지 쓰는 전체 시험과 새 맥 복구,
-# Worker 자체의 시험, 오라클 무료 컨테이너의 표 시험을 돌린다. python.yml은 aind 템플릿이 관리하므로 이 파일을 따로 둔다(프로젝트 소유).
-# 진짜 Cloudflare에는 붙지 않는다. Cloudflare 열쇠를 넣지 않는다(ADR-0011). 시험의 곡은 지어낸 것이다.
+# 통합 시험: 백엔드 전체 시험과 오라클 무료 컨테이너의 표 시험을 돌린다.
+# python.yml은 aind 템플릿이 관리하므로 이 파일을 따로 둔다(프로젝트 소유).
+# 진짜 오라클과 허깅페이스에는 붙지 않는다. 열쇠를 넣지 않는다(ADR-0013). 시험의 곡은 지어낸 것이다.
 # 필수 검사: .github/ruleset-integration.json(PROJECT.md 「통합 시험」).
 name: integration
 on:
@@ -18,15 +18,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-      - working-directory: worker
-        run: pnpm install --frozen-lockfile
       # 인코더 이름표 시험이 지어낸 소리를 인코딩하고 앞뒤를 풀어 견준다(ADR-0014)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg lame
       - working-directory: backend
         run: |
           uv sync --locked
           uv run pytest
-      - run: bash backend/tests/recover.sh
   # 오라클 공식 무료 컨테이너(가벼운 판)에서 표가 지키는 것과 마이그레이션을 본다(ADR-0013).
   # 진짜 오라클에는 붙지 않는다. 비밀번호는 돌릴 때마다 실행 번호로 만드는 시험 컨테이너 안의 값이다.
   oracle:
@@ -54,18 +51,3 @@ jobs:
         run: |
           uv sync --locked
           uv run pytest tests/oracle
-  worker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: worker
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec biome ci .
-      - run: pnpm exec tsc --noEmit
-      - run: pnpm run test

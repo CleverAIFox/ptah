@@ -5,11 +5,7 @@
 """
 
 import json
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-
-from .cloud import Store, step
-from .layout import space
+from collections.abc import Callable
 
 JUDGE_VERSION = 1  # 지시문을 바꾸면 1 올린다
 VERDICTS = ("맞음", "틀림", "모름")
@@ -54,50 +50,3 @@ def undo(line: str, before: str, after: str) -> str | None:
     places = [i for i, ch in enumerate(line) if not ch.isspace()]
     left, right = places[start], places[start + len(want) - 1] + 1
     return line[:left] + before + line[right:]
-
-
-@dataclass(frozen=True)
-class Judged:
-    """판정 하나."""
-
-    name: str
-    before: str
-    after: str
-    verdict: str
-
-
-def judge_all(store: Store, judge: Judge) -> Iterator[Judged]:
-    """아직 판정하지 않은 말을 하나씩 판정한다. 멈추면 남은 것부터 이어 한다."""
-    keep = [r["word"] for r in store.rows("keep_words")]
-    for w in store.rows("waiting_judge"):
-        track_id, name, no = w["track_id"], w["name"], w["line_no"]
-        before, after = w["before"], w["after"]
-        row = store.one("lyrics_of", track_id=track_id)
-        lines = row["lyrics"].split("\n") if row else []
-        if no > len(lines):
-            continue
-        answer = judge(before, after, lines[no - 1])
-        applied = True
-        if answer == "틀림":
-            old = undo(lines[no - 1], before, after)
-            if old is None:
-                answer = "모름"
-            else:
-                lines[no - 1] = space(old, keep)
-                applied = False
-        steps = []
-        if not applied:
-            steps.append(step("set_lyrics", track_id=track_id, lyrics="\n".join(lines)))
-        steps.append(
-            step(
-                "set_verdict",
-                track_id=track_id,
-                line_no=no,
-                before=before,
-                after=after,
-                verdict=answer,
-                applied=1 if applied else 0,
-            )
-        )
-        store.run(*steps)
-        yield Judged(name, before, after, answer)

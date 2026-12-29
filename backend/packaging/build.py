@@ -183,7 +183,8 @@ def main() -> int:
         "LSMinimumSystemVersion": "13.0",
         # 처음 SSD를 열 때 macOS가 묻는 창에 보일 까닭
         "NSRemovableVolumesUsageDescription": (
-            "외장 SSD에서 고른 곡 파일(mp3, 가사, 앨범아트, 목록)을 읽습니다."
+            "외장 SSD에서 고른 곡 파일(mp3, 가사, 앨범아트, 목록)을 읽고,"
+            " 다 넣은 뒤 지웁니다."
         ),
     }
     info.write_bytes(plistlib.dumps(plist))

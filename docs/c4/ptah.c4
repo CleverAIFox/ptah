@@ -11,7 +11,7 @@ model {
     description '넣을 파일을 고르거나 놓고, 볼 것을 고치고, 이상한 수정을 되돌리고, 골든셋에 답한다'
   }
   ptah = system 'Ptah' {
-    description '맥 앱 하나(창, 127.0.0.1 서버). 등록, 확인, 다듬기, 판정, 편집, 검사, 내보내기. 창을 닫으면 다 끝난다'
+    description '맥 앱 하나(창, 127.0.0.1 서버). 노래 추가(다듬기, 판정, 편집, 검사), 수정, 되돌리기, 다운로드. 창을 닫으면 다 끝난다'
   }
   gemma = system 'Gemma 4 12B(Ollama)' {
     description '가사의 틀린 글자. 쓰는 동안만 켠다'
@@ -19,20 +19,20 @@ model {
   judge = system 'gpt-oss-20b(Ollama)' {
     description 'Gemma가 고친 말의 판정. Gemma가 내려간 뒤에 켠다'
   }
-  worker = system 'Cloudflare Worker' {
-    description '앱이 붙는 문 하나. 열쇠를 보고, 정해 둔 SQL만 돌리고, 값을 검사한다'
+  oradb = store '오라클 Autonomous AI Database' {
+    description '곡 정보, 가사, 앨범아트, 플레이리스트의 원본. 값 검사는 표가 한다. 수정과 삭제는 7일 안에 되돌린다'
   }
-  d1 = store 'Cloudflare D1' {
-    description '곡 정보와 가사의 원본. 7일 안으로 되돌릴 수 있다'
+  objects = store '오라클 Object Storage' {
+    description '완성 mp3의 원본. 이름은 내용의 sha256. 공개하지 않는다'
   }
-  r2 = store 'Cloudflare R2' {
-    description 'mp3와 앨범아트의 원본. 이름은 내용의 sha256. 공개하지 않는다'
+  hf = store '허깅페이스 비공개 버킷' {
+    description '복원용 사본. 표는 JSON Lines, 파일은 sha256 이름. 평소에는 읽지 않는다'
   }
   files = store '넣을 파일' {
     description '사용자가 그때 고른 노래 목록, 가사, mp3, 앨범아트(SSD나 맥). 읽기만 한다'
   }
-  out = store '내보낸 폴더' {
-    description '완성된 mp3를 받은 곳(SSD의 노래 등)'
+  out = store '다운로드 폴더' {
+    description '완성된 mp3를 받은 곳'
   }
   github = system 'GitHub 릴리스' {
     description '깃액션이 맥 러너에서 만든 앱과 빌드 증명'
@@ -43,11 +43,11 @@ model {
 
   owner -> files '고르거나 놓음'
   owner -> ptah '볼 것 고치기, 되돌리기'
-  ptah -> files '읽기'
-  ptah -> worker '열쇠를 붙여 부름'
-  worker -> d1 '정해 둔 SQL'
-  worker -> r2 '올리기, 받기'
-  ptah -> out '완성본 내보내기'
+  ptah -> files '읽기, 다 넣은 뒤 지우기'
+  ptah -> oradb '표 읽기·쓰기(mTLS)'
+  ptah -> objects 'mp3 올리기, 받기(API 서명 키)'
+  ptah -> hf '저장할 때마다 백업, 대조'
+  ptah -> out '다운로드'
   ptah -> gemma '가사'
   ptah -> judge '고친 말'
   ptah -> github '새 판 묻기, 누르면 받기'
