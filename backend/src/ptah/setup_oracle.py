@@ -222,6 +222,10 @@ def _policy_lines(comp_name: str) -> list[str]:
     ]
     return [
         *objects,
+        # 덜 끝난 나눠 올리기의 목록(ListMultipartUploads)은 버킷 권한 BUCKET_READ다
+        f"Allow group {group} to read buckets in compartment {comp_name}"
+        f" where all {{target.bucket.name = '{BUCKET}',"
+        " request.permission = 'BUCKET_READ'}",
         f"Allow group {group} to use autonomous-databases in compartment {comp_name}"
         " where any {request.operation = 'GetAutonomousDatabase',"
         " request.operation = 'StartAutonomousDatabase'}",
@@ -510,6 +514,7 @@ def check_app(config: dict[str, Any]) -> None:
             r = objects.ranged(key, 2, 5)
             assert (r.status, b"".join(r.body)) == (206, data[2:6])
             objects.delete([key])
+            objects.abort_uploads(24 * 3600)  # 덜 끝난 나눠 올리기 목록
             state = database_.get_autonomous_database(config["db_id"]).data
             break
         except Exception:
@@ -517,7 +522,7 @@ def check_app(config: dict[str, Any]) -> None:
                 raise
             say("정책이 퍼지기를 기다리는 중")
             time.sleep(30)
-    say("앱이 할 일: 객체 올리기·받기·범위·지우기, DB 상태 읽기 됨")
+    say("앱이 할 일: 객체 올리기·받기·범위·지우기, 나눠 올리기 목록, DB 상태 읽기 됨")
     models = oci.database.models
     must_fail = {
         "버킷 목록": lambda: storage.list_buckets(
