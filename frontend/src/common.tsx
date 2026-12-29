@@ -14,8 +14,19 @@ import {
 import { SidebarTrigger } from "@/ui/sidebar";
 
 /** 그림 주소는 이 서버의 앨범아트나 고른 파일(blob:)만 쓴다. 다른 것은 빈 그림. */
-export const coverSrc = (src: string): string =>
-	/^(\/api\/art\/|blob:)/.test(src) ? src : "";
+export const coverSrc = (src: string): string => {
+	let url: URL;
+	try {
+		url = new URL(src, window.location.origin);
+	} catch {
+		return "";
+	}
+	const art =
+		url.origin === window.location.origin &&
+		url.pathname.startsWith("/api/art/");
+	if (url.protocol === "blob:" || art) return encodeURI(decodeURI(url.href));
+	return "";
+};
 
 /** 앨범아트. 서버가 DB에서 읽어 메모리에만 둔 그림을 준다. */
 export const Cover = ({
