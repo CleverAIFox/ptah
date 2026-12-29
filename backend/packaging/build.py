@@ -92,7 +92,8 @@ def licenses(work: Path) -> Path:
     out = work / "licenses"
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy(HERE / "THIRD_PARTY_NOTICES.md", out / "THIRD_PARTY_NOTICES.md")
-    packages = Path(site.getsitepackages()[0])
+    # uv run --with는 환경을 겹친다. 첫 site-packages가 이 프로젝트 것이 아니다
+    places = [Path(p) for p in dict.fromkeys([*site.getsitepackages(), *sys.path]) if p]
     copies = {
         "_soundfile_data/COPYING": "LGPL-2.1.txt",
         "soundfile-*.dist-info/LICENSE": "soundfile-LICENSE.txt",
@@ -103,7 +104,9 @@ def licenses(work: Path) -> Path:
         "numpy-*.dist-info/licenses/LICENSE.txt": "numpy-LICENSE.txt",
     }
     for pattern, name in copies.items():
-        found = sorted(packages.glob(pattern))
+        found = sorted(
+            {f.resolve() for d in places if d.is_dir() for f in d.glob(pattern)}
+        )
         if len(found) != 1:
             sys.exit(f"라이선스 파일을 찾지 못했다: {pattern}")
         shutil.copy(found[0], out / name)
