@@ -73,8 +73,19 @@ def session() -> tuple[dict[str, Any], Any]:
 
 
 def _wait(what: str, get: Callable[[], str], want: str, limit: int = 1800) -> None:
+    """만든 직후에는 읽기가 404일 수 있다(IAM은 늦게 퍼진다). 그동안은 기다린다."""
+    import oci
+
+    def now_state() -> str:
+        try:
+            return get()
+        except oci.exceptions.ServiceError as e:
+            if e.status != 404:
+                raise
+            return "아직 안 보임"
+
     start = time.monotonic()
-    while (now := get()) != want:
+    while (now := now_state()) != want:
         if time.monotonic() - start > limit:
             raise SetupProblem(f"{what}이 {want}가 되지 않았어요({now})")
         time.sleep(10)
@@ -217,23 +228,66 @@ def _policy_lines(comp_name: str) -> list[str]:
     ]
 
 
+def _service_user(identity: Any, tenancy: str) -> None:
+    """앱 사용자를 ID 도메인에 만든다.
+
+    ID 도메인은 사람 사용자에 이메일을 요구하고, 이메일이 없는 서비스 사용자는
+    API 열쇠를 가질 수 없다. 그래서 메일을 받지 않는 예약 주소(RFC 2606의 example.com)를
+    적고 알림 메일을 보내지 않는다. 콘솔 로그인은 아래에서 끈다.
+    """
+    import oci
+
+    domains = [d for d in identity.list_domains(tenancy).data if d.type == "DEFAULT"]
+    if not domains:
+        raise SetupProblem("기본 ID 도메인을 찾지 못했어요")
+    client = oci.identity_domains.IdentityDomainsClient(
+        identity.base_client.config, domains[0].url, signer=identity.base_client.signer
+    )
+    m = oci.identity_domains.models
+    client.create_user(
+        user=m.User(
+            schemas=["urn:ietf:params:scim:schemas:core:2.0:User"],
+            user_name=APP,
+            description="Ptah 앱(최소 권한)",
+            name=m.UserName(family_name=APP),
+            emails=[
+                m.UserEmails(value=f"{APP}@example.com", type="work", primary=True)
+            ],
+            urn_ietf_params_scim_schemas_oracle_idcs_extension_user_user=(
+                m.ExtensionUserUser(bypass_notification=True)
+            ),
+        )
+    )
+
+
+def _named(items: list[Any]) -> list[Any]:
+    """이름 거르기(name=)는 ID 도메인 사용자를 찾지 못한다. 받아서 거른다."""
+    return [x for x in items if x.name == APP]
+
+
+def _found_user(identity: Any, tenancy: str) -> Any:
+    start = time.monotonic()
+    while not (users := _named(identity.list_users(tenancy).data)):
+        if time.monotonic() - start > 300:
+            raise SetupProblem("만든 앱 사용자가 보이지 않아요")
+        time.sleep(10)
+    return users[0]
+
+
 def app_user(identity: Any, tenancy: str, check: bool) -> tuple[str, str]:
     """앱 사용자와 그룹, 정책, API 열쇠. (사용자 OCID, 열쇠 지문)."""
     import oci
     from cryptography.hazmat.primitives import serialization
 
     models = oci.identity.models
-    users = [u for u in identity.list_users(tenancy, name=APP).data]
+    users = _named(identity.list_users(tenancy).data)
     if users:
         user = users[0]
     elif check:
         raise SetupProblem("앱 사용자가 없어요")
     else:
-        user = identity.create_user(
-            models.CreateUserDetails(
-                compartment_id=tenancy, name=APP, description="Ptah 앱(최소 권한)"
-            )
-        ).data
+        _service_user(identity, tenancy)
+        user = _found_user(identity, tenancy)
     # 콘솔 비밀번호, 인증 토큰 등은 끈다. API 열쇠만 쓴다
     identity.update_user_capabilities(
         user.id,
@@ -247,7 +301,7 @@ def app_user(identity: Any, tenancy: str, check: bool) -> tuple[str, str]:
             can_use_db_credentials=False,
         ),
     )
-    groups = identity.list_groups(tenancy, name=APP).data
+    groups = _named(identity.list_groups(tenancy).data)
     group = (
         groups[0]
         if groups
@@ -265,7 +319,7 @@ def app_user(identity: Any, tenancy: str, check: bool) -> tuple[str, str]:
             models.AddUserToGroupDetails(user_id=user.id, group_id=group.id)
         )
     lines = _policy_lines(NAME)
-    policies = identity.list_policies(tenancy, name=APP).data
+    policies = _named(identity.list_policies(tenancy).data)
     if policies:
         if sorted(policies[0].statements) != sorted(lines):
             identity.update_policy(
@@ -362,6 +416,8 @@ def _connect(user: str, password: str, wallet_zip: bytes, wallet_pw: str) -> Any
 
 def db_users_and_tables() -> list[str]:
     """ADMIN으로 표 주인과 앱 사용자를 만들고, 표 주인으로 마이그레이션한다."""
+    import oracledb
+
     from .oracle import APP_USER, OWNER, WALLET_NAME, WALLET_PASSWORD_NAME
 
     wallet_zip = base64.b64decode(_need(WALLET_NAME))
@@ -374,7 +430,11 @@ def db_users_and_tables() -> list[str]:
         for user, password in ((OWNER, owner_pw), (APP_USER, app_pw)):
             cur.execute("SELECT COUNT(*) FROM dba_users WHERE username = :u", u=user)
             verb = "ALTER" if cur.fetchone()[0] else "CREATE"
-            cur.execute(f'{verb} USER {user} IDENTIFIED BY "{password}"')
+            try:
+                cur.execute(f'{verb} USER {user} IDENTIFIED BY "{password}"')
+            except oracledb.DatabaseError as e:
+                if "ORA-28007" not in str(e):  # 같은 비밀번호로 다시 돌림
+                    raise
         cur.execute(f"ALTER USER {OWNER} QUOTA UNLIMITED ON {TABLESPACE}")
         cur.execute(
             f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE TRIGGER,"
@@ -415,7 +475,11 @@ def denied(fn: Callable[[], object]) -> bool:
     try:
         fn()
     except oci.exceptions.ServiceError as e:
-        return e.status in (401, 403, 404)
+        # 버킷 만들기는 권한이 없어도 「이미 있거나 권한이 없음」(409)으로 답한다.
+        # 정말 없는지는 main이 관리자 로그인으로 다시 본다
+        return e.status in (401, 403, 404) or (
+            e.status == 409 and e.code == "BucketAlreadyExists"
+        )
     return False
 
 
@@ -514,8 +578,16 @@ def main(argv: list[str]) -> int:
             wallet(database_client, d.id)
         db_users_and_tables()
         check_app(app_config)
+        listed = cast(Any, storage.list_buckets(namespace, comp)).data
+        names = [b.name for b in listed]
+        if names != [BUCKET]:
+            raise SetupProblem("앱 사용자가 버킷을 만든 것 같아요. 여기서 멈춥니다")
+        say("버킷: ptah-mp3 하나뿐(맞음)")
     except SetupProblem as e:
         say(f"멈춤: {e}")
+        return 1
+    except oci.exceptions.ServiceError as e:  # 식별자가 담긴 본문은 보이지 않는다
+        say(f"멈춤: 오라클이 거절했어요({e.status} {e.code}, {e.operation_name})")
         return 1
     say("끝")
     return 0
