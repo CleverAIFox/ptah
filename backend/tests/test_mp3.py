@@ -143,7 +143,7 @@ def _encoded(tmp_path: Path, name: str, how: str) -> Path:
     import subprocess
 
     if not (shutil.which("ffmpeg") and shutil.which("lame")):
-        pytest.fail("ffmpeg와 lame이 필요하다(CI는 python.yml이 설치한다)")
+        pytest.fail("ffmpeg와 lame이 필요하다(CI는 워크플로가 설치한다)")
     wav = tmp_path / f"{name}.wav"
     out = tmp_path / f"{name}.mp3"
     sine = "sine=frequency=440:duration=1:sample_rate=44100"
