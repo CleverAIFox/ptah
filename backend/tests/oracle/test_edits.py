@@ -51,7 +51,11 @@ def test_edit_rebuilds_and_undo_cleans(setup, tmp_path: Path) -> None:  # noqa: 
     lib, objects, (a, b) = setup
     old = {r["track_id"]: r["mp3_key"] for r in lib.songs()}
     change = edits.edit(
-        lib, objects, [a, b], Change(artist="  을 "), root=tmp_path / "w"
+        lib,
+        objects,
+        [a, b],
+        Change(artist="  을 "),
+        where=edits.Where(tmp_path / "j", tmp_path / "w"),
     )
     rows = {r["track_id"]: r for r in lib.songs()}
     assert rows[a]["artist"] == "을" and rows[a]["mp3_key"] != old[a]
@@ -70,7 +74,13 @@ def test_edit_rebuilds_and_undo_cleans(setup, tmp_path: Path) -> None:  # noqa: 
 def test_same_tags_do_not_rebuild(setup, tmp_path: Path) -> None:  # noqa: ANN001
     lib, objects, (a, _b) = setup
     before = objects.requests
-    edits.edit(lib, objects, [a], Change(source="벅스"), root=tmp_path / "w")
+    edits.edit(
+        lib,
+        objects,
+        [a],
+        Change(source="벅스"),
+        where=edits.Where(tmp_path / "j", tmp_path / "w"),
+    )
     assert objects.requests == before  # 받지도 올리지도 않았다
     row = lib.song(a)
     assert row is not None and row["source"] == "벅스"
@@ -90,7 +100,13 @@ def test_one_failure_cancels_all(setup, tmp_path: Path) -> None:  # noqa: ANN001
     objects.download = flaky  # type: ignore[method-assign]
     keys = set(objects.list())
     with pytest.raises(OSError):
-        edits.edit(lib, objects, [a, b], Change(album="새 앨범"), root=tmp_path / "w")
+        edits.edit(
+            lib,
+            objects,
+            [a, b],
+            Change(album="새 앨범"),
+            where=edits.Where(tmp_path / "j", tmp_path / "w"),
+        )
     assert {r["album"] for r in lib.songs()} == {"앨범"}
     assert set(objects.list()) == keys  # 먼저 올린 새 mp3도 치웠다
     assert lib.last_change() is None
@@ -103,7 +119,7 @@ def test_new_art_and_lyrics(setup, tmp_path: Path) -> None:  # noqa: ANN001
         objects,
         [a],
         Change(art=PNG, art_mime="image/png", lyrics="새  가사 \n"),
-        root=tmp_path / "w",
+        where=edits.Where(tmp_path / "j", tmp_path / "w"),
     )
     row = lib.song(a)
     assert (

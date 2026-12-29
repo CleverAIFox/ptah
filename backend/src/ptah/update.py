@@ -23,10 +23,11 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from . import jobs
 
 REPO = "CleverAIFox/ptah"
 API = f"https://api.github.com/repos/{REPO}"
@@ -213,8 +214,8 @@ def install() -> dict[str, object]:
             return {"ok": False, "why": "새 판이 없습니다"}
         data = _download(asset["url"])
         trust(asset, data)
-        with tempfile.TemporaryDirectory() as tmp:
-            zip_path = Path(tmp) / "new.zip"
+        with jobs.scratch("새판") as tmp:
+            zip_path = tmp / "new.zip"
             zip_path.write_bytes(data)
             subprocess.run(["ditto", "-x", "-k", zip_path, tmp], check=True)
             new = Path(tmp) / "Ptah.app"

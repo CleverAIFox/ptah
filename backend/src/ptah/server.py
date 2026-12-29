@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import logging
 import os
 import re
@@ -130,6 +131,12 @@ class Ids(BaseModel):
     """곡 번호들."""
 
     ids: list[int]
+
+
+class UndoBody(BaseModel):
+    """되돌릴 번호. 화면이 받은 그 번호를 보낸다(두 번 보내도 한 번만 된다)."""
+
+    id: int
 
 
 class EditBody(BaseModel):
@@ -303,10 +310,11 @@ def create_app(
     port: int = PORT,
     window: Window | None = None,
     tools: Callable[[Context, Job], batch.Tools] | None = None,
-    work: Path = batch.WORK,
+    where: edits.Where | None = None,
 ) -> FastAPI:
     """서버를 만든다. 보관함은 `open_context`가 연다(깨우기 포함, 따로 도는 줄에서)."""
     app = FastAPI(title="Ptah", docs_url=None, redoc_url=None, openapi_url=None)
+    where = where or edits.Where()
     hosts, origins = _names(port)
     basket = Basket()
     app.state.basket = basket
@@ -328,7 +336,8 @@ def create_app(
         try:
             ctx = open_context(say)
             opened.update(ctx=ctx, state="ready", text="", error="")
-            ctx.on_open()
+            ctx.on_open(where)
+            saved_batches()
         except Offline:
             opened.update(state="offline", text=OFFLINE)
         except Asleep as e:
@@ -341,11 +350,26 @@ def create_app(
         opened.update(state="opening", text="", done=0.0)
         threading.Thread(target=opening, daemon=True).start()
 
+    def saved_batches() -> None:
+        """저장까지 마친(또는 저장됐는지 모르는) 묶음은 켤 때 스스로 이어 한다.
+
+        백업, 대조, 삭제는 로컬 AI가 필요 없다. 저장 전의 묶음은 화면이 묻는다.
+        """
+        for id in batch.pending(where.jobs_dir):
+            try:
+                state = batch.load(id, where.jobs_dir)
+            except OSError, ValueError, TypeError:
+                continue
+            if state.step >= 4 or state.saving:
+                # 다른 일이 돌고 있으면 다음에 켤 때 한다
+                with contextlib.suppress(HTTPException):
+                    resume_batch()
+                return
+
     app.state.reopen = reopen
     app.state.job = lambda: jobs["job"]
     app.state.stop = stop
     app.state.context = lambda: opened["ctx"]
-    reopen()
 
     @app.middleware("http")
     async def same_machine_only(
@@ -425,7 +449,7 @@ def create_app(
                     "kind": last["kind"],
                     "songs": last["songs"],
                 },
-                "pending": [p.name for p in batch.pending(work)],
+                "pending": batch.pending(where.jobs_dir),
             }
 
         return guard(read)
@@ -567,7 +591,7 @@ def create_app(
                 body.ids,
                 change,
                 progress=lambda d, t: job.progress(0, "mp3 다시 만드는 중", d, t, ""),
-                root=work,
+                where=where,
             )
             c.changed(art=change.art is not None or change.album is not None)
             n = len(body.ids)
@@ -580,22 +604,26 @@ def create_app(
     def delete(body: Ids) -> dict[str, object]:
         def write() -> dict[str, object]:
             c = ctx()
-            change_set = edits.delete(c.lib, body.ids)
+            change_set = edits.delete(c.lib, body.ids, where)
             c.changed()
             return {"undo": change_set}
 
         return guard(write)
 
     @app.post("/api/undo")
-    def undo_last() -> dict[str, object]:
+    def undo_one(body: UndoBody) -> dict[str, object]:
+        """화면이 보낸 번호를 되돌린다. 이미 되돌린 번호면 아무것도 하지 않는다."""
+
         def write() -> dict[str, object]:
             c = ctx()
-            last = c.lib.last_change()
-            if last is None:
-                raise edits.EditProblem("되돌릴 것이 없어요")
-            done = edits.undo(c.lib, c.objects, int(last["change_set_id"]))
-            c.changed(art=True)
-            return {"kind": done.kind, "songs": len(done.tracks)}
+            done = edits.undo(c.lib, c.objects, body.id, where)
+            if not done.already:
+                c.changed(art=True)
+            return {
+                "kind": done.kind,
+                "songs": len(done.tracks),
+                "already": done.already,
+            }
 
         return guard(write)
 
@@ -712,7 +740,7 @@ def create_app(
                 [body.track_id],
                 Change(lyrics="\n".join(lines)),
                 {body.track_id: rows},
-                root=work,
+                where=where,
             )
             c.changed()
             job.message = "원래대로 돌렸어요"
@@ -795,7 +823,9 @@ def create_app(
 
     def batch_tools(c: Context, job: Job) -> batch.Tools:
         if tools is not None:
-            return tools(c, job)
+            given = tools(c, job)
+            given.jobs_dir, given.work_dir = where.jobs_dir, where.work_dir
+            return given
         from .gemma import JUDGE, MODEL, ask_gemma, ask_judge
 
         def progress(step: int, stage: str, done: int, total: int, text: str) -> None:
@@ -811,6 +841,8 @@ def create_app(
             ask_judge(),
             made_label(f"{MODEL} {JUDGE}"),
             progress,
+            jobs_dir=where.jobs_dir,
+            work_dir=where.work_dir,
         )
 
     def _serving() -> Any:
@@ -840,7 +872,7 @@ def create_app(
         def run(job: Job) -> int:
             c = ctx()
             with _serving():
-                state = batch.run(the_plan, batch_tools(c, job), work)
+                state = batch.run(the_plan, batch_tools(c, job))
             return _finish(job, state)
 
         return start("노래 추가", run)
@@ -848,15 +880,17 @@ def create_app(
     @app.post("/api/batch/resume")
     def resume() -> dict[str, object]:
         """끝나지 않은 묶음을 이어 한다."""
-        waiting = batch.pending(work)
+        return resume_batch()
+
+    def resume_batch() -> dict[str, object]:
+        waiting = batch.pending(where.jobs_dir)
         if not waiting:
             raise HTTPException(400, "계속할 노래 추가가 없어요")
 
         def run(job: Job) -> int:
             c = ctx()
-            folder = waiting[0]
             with _serving():
-                state = batch.resume(folder, batch.load(folder), batch_tools(c, job))
+                state = batch.resume(waiting[0], batch_tools(c, job))
             return _finish(job, state)
 
         return start("노래 추가", run)
@@ -867,9 +901,9 @@ def create_app(
 
         def write() -> dict[str, object]:
             c = ctx()
-            for folder in batch.pending(work):
-                batch.abandon(folder, batch_tools(c, Job("치우기")))
-            return {"pending": [p.name for p in batch.pending(work)]}
+            for id in batch.pending(where.jobs_dir):
+                batch.abandon(id, batch_tools(c, Job("치우기")))
+            return {"pending": batch.pending(where.jobs_dir)}
 
         try:
             return guard(write)
@@ -992,6 +1026,7 @@ def create_app(
                 return FileResponse(target)
             return FileResponse(SCREEN / "index.html")
 
+    reopen()  # 맨 끝에서 연다. 여는 줄이 위의 일들을 부를 수 있다
     return app
 
 

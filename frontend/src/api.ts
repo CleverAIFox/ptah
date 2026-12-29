@@ -174,7 +174,11 @@ export const api = {
 	edit: (ids: number[], change: Change) =>
 		call<Started>("/api/edit", { ids, ...change }),
 	remove: (ids: number[]) => call<{ undo: number }>("/api/delete", { ids }),
-	undo: () => call<{ kind: string; songs: number }>("/api/undo", {}),
+	// 화면이 본 그 번호를 보낸다. 두 번 보내도 한 번만 되돌린다(ADR-0014)
+	undo: (id: number) =>
+		call<{ kind: string; songs: number; already: boolean }>("/api/undo", {
+			id,
+		}),
 	playlists: () => call<Playlist[]>("/api/playlists"),
 	newPlaylist: (name: string) =>
 		call<{ id: number }>("/api/playlists", { name }),

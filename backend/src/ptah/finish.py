@@ -6,12 +6,10 @@
 
 import hashlib
 import json
-import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
 
-from . import mp3
+from . import jobs, mp3
 from .cloud import Store, step
 
 # 태그를 쓰는 방법을 바꾸면 1 올린다. 오르면 모든 완성본을 다시 쓴다
@@ -70,9 +68,9 @@ def finish_one(store: Store, row: dict[str, object]) -> Made:
     want = fingerprint(tags, art_key)
     if row["mp3_done"] and row["mp3_tags"] == want:
         return Made(name, "그대로")
-    with tempfile.TemporaryDirectory(prefix="ptah-") as work:
-        source = Path(work) / "source.mp3"
-        target = Path(work) / "done.mp3"
+    with jobs.scratch("완성") as work:
+        source = work / "source.mp3"
+        target = work / "done.mp3"
         with source.open("wb") as f:
             store.download(str(row["mp3_key"]), f)
         try:

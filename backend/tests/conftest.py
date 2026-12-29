@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from fakes import JPEG, mp3
 
-from ptah import gemma
+from ptah import gemma, jobs
 
 WORKER = Path(__file__).parents[2] / "worker"
 TEST_KEY = "not-a-secret-test-key-aaaaaaaaaaaaaaaaaaaa"  # 시험용. 진짜 열쇠가 아니다
@@ -31,7 +31,12 @@ def own_state(
 
     진짜 Cloudflare와 열쇠, 맥의 모델은 쓰지 않는다.
     """
-    monkeypatch.setenv("PTAH_STATE", str(tmp_path_factory.mktemp("mac")))
+    state = tmp_path_factory.mktemp("mac")
+    monkeypatch.setenv("PTAH_STATE", str(state))
+    # 진행 기록과 작업 폴더도 시험마다 따로(맥의 Application Support, Caches를 안 씀)
+    monkeypatch.setattr(jobs, "STATE", state)
+    monkeypatch.setattr(jobs, "JOBS", state / "jobs")
+    monkeypatch.setattr(jobs, "WORK", tmp_path_factory.mktemp("work"))
     monkeypatch.setenv("PTAH_URL", "http://127.0.0.1:9")  # 쓰는 시험은 store가 바꾼다
     monkeypatch.setenv("PTAH_API_KEY", TEST_KEY)
     # 맥의 Ollama는 다른 일과 함께 쓴다. 시험은 모델을 돌리지 않고 닿지 않는 자리를 본다

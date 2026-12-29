@@ -63,6 +63,8 @@ def tools(lib: Library, tmp_path: Path, **over: object) -> batch.Tools:
         "judge": judge_all("맞음"),
         "model": "시험 모델",
         "sleep": lambda _s: None,
+        "jobs_dir": tmp_path / "jobs",
+        "work_dir": tmp_path / "work",
         **over,
     }
     return batch.Tools(**values)  # type: ignore[arg-type]
@@ -87,11 +89,12 @@ def test_all_seven_steps(lib: Library, folder: Path, tmp_path: Path) -> None:
     seen: list[int] = []
     t.progress = lambda step, *_: seen.append(step)
     the_plan = plan(folder)
-    state = batch.run(the_plan, t, root)
+    state = batch.run(the_plan, t)
     assert sorted(set(seen)) == [1, 2, 3, 4, 5, 6, 7]
     assert state.left == []
     assert not folder.exists() or inputs(folder) == []  # 고른 파일과 짝을 지웠다
     assert list(root.iterdir()) == []  # 작업 폴더도 남지 않는다
+    assert list((tmp_path / "jobs").iterdir()) == []  # 진행 기록도
     songs = {r["title"]: r for r in lib.songs()}
     assert set(songs) == {"가곡", "나곡", "다곡"}
     na = lib.song(songs["나곡"]["track_id"])
@@ -108,10 +111,11 @@ def test_check_failure_saves_nothing(lib: Library, tmp_path: Path, box) -> None:
     folder = box(line="가곡/갑가수//가 앨범///4:23", sec=200)  # 길이가 다르다
     root = tmp_path / "work"
     with pytest.raises(batch.BatchProblem) as e:
-        batch.run(picked(folder).plan(), tools(lib, tmp_path), root)
+        batch.run(picked(folder).plan(), tools(lib, tmp_path))
     assert e.value.step == 2
     assert lib.songs() == [] and inputs(folder)
-    assert list(root.iterdir()) == []
+    assert not root.exists() or list(root.iterdir()) == []
+    assert list((tmp_path / "jobs").iterdir()) == []
 
 
 def test_upload_failure_cancels_the_batch(
@@ -123,20 +127,34 @@ def test_upload_failure_cancels_the_batch(
 
     def put(key: str, path: Path) -> int:
         calls["n"] += 1
-        if calls["n"] == 2:
-            raise ObjectProblem("Object Storage에 닿지 않아요")  # 저장 중 인터넷이 끊김
+        if calls["n"] >= 2:  # 두 번째부터 계속 끊김(다시 해도 안 됨)
+            raise ObjectProblem("Object Storage에 닿지 않아요")
         return real_put(key, path)
 
     objects.put = put  # type: ignore[method-assign]
     before = inputs(folder)
     with pytest.raises(batch.BatchProblem) as e:
-        batch.run(
-            plan(folder), tools(lib, tmp_path, objects=objects), tmp_path / "work"
-        )
+        batch.run(plan(folder), tools(lib, tmp_path, objects=objects))
     assert e.value.step == 4
     assert lib.songs() == []  # 반쪽 곡이 없다
     assert objects.list() == {}  # 올린 첫 mp3도 치웠다
     assert inputs(folder) == before  # 원본은 그대로
+
+
+def test_one_upload_blip_is_retried(lib: Library, folder: Path, tmp_path: Path) -> None:
+    objects = DirObjects(tmp_path / "objects")
+    real_put = objects.put
+    calls = {"n": 0}
+
+    def put(key: str, path: Path) -> int:
+        calls["n"] += 1
+        if calls["n"] == 2:  # 한 번만 끊김
+            raise ObjectProblem("Object Storage에 닿지 않아요")
+        return real_put(key, path)
+
+    objects.put = put  # type: ignore[method-assign]
+    state = batch.run(plan(folder), tools(lib, tmp_path, objects=objects))
+    assert state.step == 7 and len(lib.songs()) == 3
 
 
 def test_backup_failure_keeps_originals_and_resumes(
@@ -145,18 +163,18 @@ def test_backup_failure_keeps_originals_and_resumes(
     bucket = backup.DirBucket(tmp_path / "hf")
     real = bucket.put
     bucket.put = lambda items: (_ for _ in ()).throw(OSError("허깅페이스에 닿지 않음"))  # type: ignore[method-assign]
-    root = tmp_path / "work"
+    jobs_dir = tmp_path / "jobs"
     before = inputs(folder)
     with pytest.raises(batch.BatchProblem) as e:
-        batch.run(plan(folder), tools(lib, tmp_path, bucket=bucket), root)
+        batch.run(plan(folder), tools(lib, tmp_path, bucket=bucket))
     assert e.value.step == 5
     assert len(lib.songs()) == 3 and inputs(folder) == before
-    (work,) = batch.pending(root)
+    (work,) = batch.pending(jobs_dir)
     with pytest.raises(batch.BatchProblem, match="계속해야"):
         batch.abandon(work, tools(lib, tmp_path))
     bucket.put = real  # type: ignore[method-assign]
-    state = batch.resume(work, batch.load(work), tools(lib, tmp_path, bucket=bucket))
-    assert state.step == 7 and not work.exists()
+    state = batch.resume(work, tools(lib, tmp_path, bucket=bucket))
+    assert state.step == 7 and batch.pending(jobs_dir) == []
     assert inputs(folder) == []
 
 
@@ -171,7 +189,7 @@ def test_mismatch_keeps_originals(lib: Library, folder: Path, tmp_path: Path) ->
     t.progress = tamper
     before = inputs(folder)
     with pytest.raises(batch.BatchProblem) as e:
-        batch.run(plan(folder), t, tmp_path / "work")
+        batch.run(plan(folder), t)
     assert e.value.step == 6
     assert any("오라클에서 mp3" in p or "오라클의 mp3" in p for p in e.value.problems)
     assert inputs(folder) == before
@@ -189,27 +207,27 @@ def test_force_quit_in_processing_then_resume(
             raise KeyboardInterrupt  # 두 번째 곡에서 강제 종료
         return fixer(prompt, text)
 
-    root = tmp_path / "work"
+    jobs_dir = tmp_path / "jobs"
     with pytest.raises(KeyboardInterrupt):
-        batch.run(plan(folder), tools(lib, tmp_path, ask=ask), root)
+        batch.run(plan(folder), tools(lib, tmp_path, ask=ask))
     assert lib.songs() == []
-    (work,) = batch.pending(root)
-    state = batch.load(work)
+    (work,) = batch.pending(jobs_dir)
+    state = batch.load(work, jobs_dir)
     assert state.step == 1 and len(state.made) >= 1  # 한 곡은 만들어 두었다
-    done = batch.resume(work, state, tools(lib, tmp_path))
+    done = batch.resume(work, tools(lib, tmp_path))
     assert done.step == 7 and len(lib.songs()) == 3
 
 
 def test_abandon_before_save_cleans_up(
     lib: Library, folder: Path, tmp_path: Path
 ) -> None:
-    root = tmp_path / "work"
+    jobs_dir = tmp_path / "jobs"
     ask = lambda prompt, text: (_ for _ in ()).throw(KeyboardInterrupt())  # noqa: E731
     with pytest.raises(KeyboardInterrupt):
-        batch.run(plan(folder), tools(lib, tmp_path, ask=ask), root)
-    (work,) = batch.pending(root)
+        batch.run(plan(folder), tools(lib, tmp_path, ask=ask))
+    (work,) = batch.pending(jobs_dir)
     batch.abandon(work, tools(lib, tmp_path))
-    assert batch.pending(root) == [] and inputs(folder)
+    assert batch.pending(jobs_dir) == [] and inputs(folder)
 
 
 def test_changed_file_is_kept_and_reported(
@@ -223,7 +241,7 @@ def test_changed_file_is_kept_and_reported(
             target.write_text("고른 뒤 바뀐 가사")
 
     t.progress = touch
-    state = batch.run(plan(folder), t, tmp_path / "work")
+    state = batch.run(plan(folder), t)
     assert [p for p in state.left if "바뀌어" in p] == [
         f"{target}: 고른 뒤 바뀌어 두었어요"
     ]

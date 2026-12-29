@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from collections import OrderedDict
@@ -22,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import archive, backup, edits
+from . import archive, backup, edits, jobs
 from .library import Library
 from .objects import Objects
 
@@ -31,10 +30,6 @@ log = logging.getLogger("ptah.context")
 ART_CAP = 96 * 1024 * 1024  # 앨범아트 메모리 한도(바이트)
 BACKUP_QUIET = 20.0  # 마지막 변경 뒤 이만큼 조용하면 백업한다(초)
 BACKUP_LATE = 10 * 60  # 이보다 오래 밀리면 알린다(초)
-STATE = Path(
-    os.environ.get("PTAH_STATE")
-    or Path.home() / "Library" / "Application Support" / "Ptah"
-)
 
 
 class ArtCache:
@@ -189,12 +184,21 @@ class Context:
         objects: Objects,
         bucket: backup.Bucket,
         quiet: float = BACKUP_QUIET,
+        where: edits.Where | None = None,
     ) -> None:
         self.lib = lib
         self.objects = objects
         self.bucket = bucket
+        self.where = where or edits.Where()
         self.art = ArtCache()
-        self.backups = Backups(lambda: archive.take(lib, objects, bucket), quiet)
+        self.backups = Backups(self._back_up, quiet)
+
+    def _back_up(self) -> str:
+        """백업하고, 그 전에 저장을 마친 일의 기록을 지운다."""
+        started = time.time()
+        name = archive.take(self.lib, self.objects, self.bucket)
+        edits.finish_saved(started, self.where)
+        return name
 
     def changed(self, art: bool = False) -> None:
         """보관함이 바뀌었다."""
@@ -202,8 +206,20 @@ class Context:
             self.art.forget()
         self.backups.changed()
 
-    def on_open(self) -> None:
-        """앱을 열 때 한 번. 7일이 지난 것을 치우고, 하루 한 번 백업을 본다."""
+    def on_open(self, where: edits.Where | None = None) -> None:
+        """앱을 열 때 한 번.
+
+        덜 끝난 수정·삭제·되돌리기를 끝내고, 기록 없는 작업 폴더를 치우고,
+        7일이 지난 것을 치우고, 하루 한 번 백업을 본다.
+        """
+        if where is not None:
+            self.where = where
+        try:
+            jobs.sweep(self.where.jobs_dir, self.where.work_dir)
+            if edits.recover(self.lib, self.objects, self.where):
+                self.changed(art=True)  # 백업만 남은 일이 있다
+        except Exception as e:  # noqa: BLE001 - 열기를 막지 않는다
+            log.warning("덜 끝난 일을 잇지 못함: %s", e)
         try:
             if edits.purge(self.lib, self.objects):
                 self.changed()
@@ -211,7 +227,7 @@ class Context:
             log.warning("정리 실패: %s", e)
         try:
             self.backups.state.problems = daily_check(
-                self.bucket, STATE / "backup-checked"
+                self.bucket, jobs.STATE / "backup-checked"
             )
         except Exception as e:  # noqa: BLE001
             log.warning("백업 점검 실패: %s", e)

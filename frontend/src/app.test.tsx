@@ -142,7 +142,24 @@ describe("보관함", () => {
 			}),
 		);
 		expect(await screen.findByText("2곡을 삭제했어요")).toBeTruthy();
-		expect(screen.getByText("되돌리기")).toBeTruthy();
+		fireEvent.click(screen.getByText("되돌리기"));
+		// 알림이 말한 그 삭제의 번호를 보낸다(마지막 것이 아니라)
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/undo")?.body).toEqual({
+				id: 1,
+			}),
+		);
+	});
+	it("⌘Z는 보이는 되돌리기의 번호를 보낸다", async () => {
+		status = { ...READY, undo: { id: 7, kind: "수정", songs: 2 } };
+		render(<App />);
+		await screen.findByText("가을 편지");
+		fireEvent.keyDown(document.body, { key: "z", metaKey: true });
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/undo")?.body).toEqual({
+				id: 7,
+			}),
+		);
 	});
 	it("검색은 곡명, 가수, 앨범을 빈칸 없이 찾는다", async () => {
 		render(<App />);

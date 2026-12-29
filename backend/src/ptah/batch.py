@@ -3,30 +3,35 @@
 1. 받기: 고른 파일의 경로, 크기, sha256을 적는다. 실패하면 멈춘다.
 2. 검사: 짝, 길이, 빠진 것, 겹치는 것. 실패하면 아무것도 저장하지 않는다.
 3. 처리: 가사 교정, 판정, mp3 완성. 실패하면 고쳐서 이어 한다.
-4. 저장: mp3를 올려 확인한 뒤 DB에 쓴다. 실패하면 이 묶음을 취소하고 올린 mp3를 치운다.
-5. 백업: 허깅페이스에 복사한다. 실패하면 다시 한다.
+4. 저장: mp3를 올려 확인한 뒤 한 트랜잭션으로 DB에 쓴다. 저장 규칙 넷(ADR-0014):
+   - DB 저장 전에 실패하면 취소한다(올린 mp3 가운데 아무도 가리키지 않는 것을 치운다).
+   - 저장됐는지 모르면(커밋 응답을 잃음) 실패로 단정하지 않고 DB에 묻는다.
+     "이 곡들이 이 mp3_key로 지금 있나": 전부 있으면 백업으로, 하나도 없으면 다시 저장,
+     일부만 있으면 멈춘다. 그동안 올린 mp3를 지우지 않는다.
+   - DB 저장 뒤의 실패는 되돌리지 않고 이어 간다.
+5. 백업: 허깅페이스에 복사한다. 실패하면 간격을 늘려 다시 한다.
 6. 대조: 오라클과 허깅페이스에서 다시 받아 지문을 견준다. 다르면 알리고 지우지 않는다.
-7. 삭제: 1단계 목록의 파일(sha256이 그대로인 것만), 그 `._` 짝, 비게 된 폴더,
-   작업 폴더를 묻지 않고 지운다(휴지통이 아니다). 남은 것은 보인다.
+7. 삭제: 1단계 목록의 파일(sha256이 그대로인 것만), 그 `._` 짝, 비게 된 폴더를
+   묻지 않고 지운다(휴지통이 아니다). 남은 것은 보인다. 되돌릴 수 없어 맨 끝에 한다.
 
-중간 파일은 ``~/Library/Caches/Ptah/work/<묶음>/``에만 둔다.
-다시 켜면 이어 하거나 치운다.
+진행 기록은 ``~/Library/Application Support/Ptah/jobs/추가-<때>.json``에, 중간 파일은
+``~/Library/Caches/Ptah/work/추가-<때>/``에 둔다(`jobs`). 4단계를 마치면 중간 파일은
+지운다. 5~7단계는 기록과 오라클·허깅페이스에서 받은 것만으로 돈다.
+중간 파일이 날아갔으면 원본으로 다시 만든다.
+올릴 mp3의 이름은 올리기 전에 기록에 적는다.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import shutil
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import archive, backup, mp3
+from . import archive, backup, edits, jobs, mp3
 from .finish import fingerprint
 from .ingest import LENGTH_LIMIT_SEC, Plan, Planned, mp3_seconds
 from .judge import Judge, undo
@@ -40,10 +45,9 @@ from .sound import known_fix
 log = logging.getLogger("ptah.batch")
 
 LIMIT = 100
-WORK = Path.home() / "Library" / "Caches" / "Ptah" / "work"
+KIND = "추가"
 STEPS = ("받기", "검사", "처리", "저장", "백업", "대조", "삭제")
-_STATE = "state.json"
-_RETRIES = 3
+_RETRIES = 4
 
 
 def _protected() -> set[Path]:
@@ -122,15 +126,17 @@ class Made:
 
 @dataclass
 class State:
-    """묶음의 진행. 작업 폴더의 state.json에 둔다."""
+    """묶음의 진행. 진행 기록(`jobs.Work.record`)에 둔다."""
 
     id: str
+    kind: str = KIND
     step: int = 0  # 마친 단계
     inputs: list[Input] = field(default_factory=list)
     songs: list[Song] = field(default_factory=list)
     made: list[Made] = field(default_factory=list)
     track_ids: list[int] = field(default_factory=list)
-    uploaded: list[str] = field(default_factory=list)
+    uploading: list[str] = field(default_factory=list)  # 올리기 전에 적은 mp3 이름
+    saving: bool = False  # DB에 쓰기 시작했다. 다시 켜면 먼저 DB에 묻는다
     left: list[str] = field(default_factory=list)  # 7단계에서 지우지 못한 것
     problems: list[str] = field(default_factory=list)
 
@@ -147,36 +153,30 @@ class Tools:
     model: str  # lyrics_made에 적을 판과 모델
     progress: Progress = quiet
     sleep: Callable[[float], None] = time.sleep
+    jobs_dir: Path | None = None  # None이면 jobs의 기본 자리
+    work_dir: Path | None = None
 
 
 def _sha(path: Path) -> str:
     return sha256_file(path)
 
 
-def _write_state(folder: Path, state: State) -> None:
-    part = folder / f".{_STATE}.part"
-    part.write_text(json.dumps(asdict(state), ensure_ascii=False))
-    part.replace(folder / _STATE)
+def _write_state(work: jobs.Work, state: State) -> None:
+    """적고 디스크에 내린 뒤에 돌아온다. 다음 단계는 그 뒤에 한다."""
+    work.save(asdict(state))
 
 
-def _read_state(folder: Path) -> State:
-    raw = json.loads((folder / _STATE).read_text())
+def _read_state(work: jobs.Work) -> State:
+    raw = work.load()
     raw["inputs"] = [Input(**i) for i in raw["inputs"]]
     raw["songs"] = [Song(**x) for x in raw["songs"]]
     raw["made"] = [Made(**m) for m in raw["made"]]
     return State(**raw)
 
 
-def new_id() -> str:
-    """작업 폴더 이름. 곡 이름은 쓰지 않는다."""
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-
-
-def pending(root: Path = WORK) -> list[Path]:
-    """끝나지 않은 작업 폴더. 앱이 켜질 때 이어 하거나 치운다."""
-    if not root.exists():
-        return []
-    return sorted(p for p in root.iterdir() if p.is_dir())
+def pending(tools_or_jobs: Path | None = None) -> list[str]:
+    """끝나지 않은 묶음(아무도 잠그지 않은 기록). 앱이 켜질 때 이어 하거나 치운다."""
+    return [i for i in jobs.unfinished(None, tools_or_jobs) if i.startswith(f"{KIND}-")]
 
 
 def _chosen(song: Planned) -> list[Path]:
@@ -185,9 +185,9 @@ def _chosen(song: Planned) -> list[Path]:
 
 
 # ── 1. 받기
-def take(plan: Plan, folder: Path, tools: Tools) -> State:
+def take(plan: Plan, work: jobs.Work, tools: Tools) -> State:
     """고른 파일을 적는다. 읽지 못하면 멈춘다."""
-    state = State(folder.name)
+    state = State(work.id)
     paths: list[Path] = []
     for song in plan.songs:
         paths += _chosen(song)
@@ -219,7 +219,7 @@ def take(plan: Plan, folder: Path, tools: Tools) -> State:
                 )
             )
     state.step = 1
-    _write_state(folder, state)
+    _write_state(work, state)
     return state
 
 
@@ -290,7 +290,30 @@ def _mime(data: bytes) -> str:
     return "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
 
 
-def process(folder: Path, state: State, tools: Tools) -> State:
+def _finish_mp3(e: Song, text: str, folder: Path) -> tuple[Path, Path, str, mp3.Tags]:
+    """원본 mp3에 태그를 넣어 완성본을 작업 폴더에 만든다. 소리가 같은지 본다."""
+    try:
+        art = Path(e.art).read_bytes()
+    except OSError as err:
+        raise BatchProblem(3, f"원본 앨범아트가 없어요: {e.art}") from err
+    if not Path(e.mp3).exists():
+        raise BatchProblem(3, f"원본 mp3가 없어요: {e.mp3}")
+    art_sha = hashlib.sha256(art).hexdigest()
+    art_file = folder / f"art-{art_sha}"
+    if not art_file.exists():
+        art_file.write_bytes(art)
+    tags = mp3.Tags(e.title, e.artist, e.album, text, art, _mime(art))
+    target = folder / f"{e.key}.mp3"
+    try:
+        mp3.make(Path(e.mp3), target, tags)
+    except mp3.BadMp3 as err:
+        raise BatchProblem(3, f"{e.artist} - {e.title}: {err}") from err
+    if mp3.sound(target) != mp3.sound(Path(e.mp3)):
+        raise BatchProblem(3, f"{e.artist} - {e.title}: 소리 데이터가 달라졌어요")
+    return target, art_file, art_sha, tags
+
+
+def process(work: jobs.Work, state: State, tools: Tools) -> State:
     """곡마다 가사를 다듬고 판정한 뒤 완성본을 작업 폴더에 만든다. 한 곡은 이어 한다."""
     done = {m.key for m in state.made}
     keep = tools.lib.keep_words()
@@ -317,21 +340,8 @@ def process(folder: Path, state: State, tools: Tools) -> State:
                 for x in result.edits
             ] + [EditRow(x.line_no, x.before, x.after, False) for x in result.rejected]
             text = _judge(result.text, edits, tools.judge, keep)
-        art = Path(e.art).read_bytes()
-        art_sha = hashlib.sha256(art).hexdigest()
-        art_file = folder / f"art-{art_sha}"
-        if not art_file.exists():
-            art_file.write_bytes(art)
-        mime = _mime(art)
-        tags = mp3.Tags(e.title, e.artist, e.album, text, art, mime)
-        target = folder / f"{e.key}.mp3"
-        try:
-            mp3.make(Path(e.mp3), target, tags)
-        except mp3.BadMp3 as err:
-            raise BatchProblem(3, f"{e.artist} - {e.title}: {err}") from err
+        target, art_file, art_sha, tags = _finish_mp3(e, text, work.folder)
         sound = mp3.sound(target)
-        if sound != mp3.sound(Path(e.mp3)):
-            raise BatchProblem(3, f"{e.artist} - {e.title}: 소리 데이터가 달라졌어요")
         finished = Mp3(
             _sha(target),
             target.stat().st_size,
@@ -346,7 +356,7 @@ def process(folder: Path, state: State, tools: Tools) -> State:
                 e.artist,
                 e.album,
                 art_sha,
-                mime,
+                tags.mime,
                 e.duration_ms,
                 e.source,
                 raw or None,
@@ -358,48 +368,68 @@ def process(folder: Path, state: State, tools: Tools) -> State:
                 art_file.name,
             )
         )
-        _write_state(folder, state)  # 한 곡마다 남겨 이어 한다
+        _write_state(work, state)  # 한 곡마다 남겨 이어 한다
     state.step = 3
-    _write_state(folder, state)
+    _write_state(work, state)
     return state
 
 
 # ── 4. 저장
-def _cancel(state: State, tools: Tools) -> None:
-    """올린 mp3 가운데 아무것도 가리키지 않는 것을 치운다."""
-    if not state.uploaded:
-        return
-    keep = tools.lib.mp3_keys()
-    tools.objects.delete([k for k in state.uploaded if k not in keep])
-    state.uploaded = []
+def _cancel(work: jobs.Work, state: State, tools: Tools) -> None:
+    """DB 저장 전에 실패했다. 올린 mp3 가운데 아무도 가리키지 않는 것을 치운다."""
+    if state.uploading:
+        try:
+            keep = edits.keep_keys(tools.lib, tools.jobs_dir, state.id)
+            tools.objects.delete([k for k in state.uploading if k not in keep])
+        except Exception as e:  # noqa: BLE001 - 못 치운 것은 고아 정리가 24시간 뒤 지운다
+            log.warning("올린 mp3를 치우지 못함: %s", e)
+    state.uploading = []
+    state.saving = False
+    _write_state(work, state)
 
 
-def save(folder: Path, state: State, tools: Tools) -> State:
-    """mp3를 모두 올리고 확인한 뒤 한 트랜잭션으로 DB에 쓴다."""
-    adding = sum(int(m.mp3["size"]) for m in state.made)
-    try:
-        tools.lib.room(adding)
-        for i, m in enumerate(state.made, 1):
-            tools.progress(
-                4, STEPS[3], i - 1, len(state.made), f"{m.artist} - {m.title}"
-            )
-            key = str(m.mp3["key"])
-            tools.objects.put(key, folder / m.file)
-            state.uploaded.append(key)
-            _write_state(folder, state)
-            # 올린 것을 앞뒤 조금만 받아 크기와 자리를 본다(요청 하나)
-            head = tools.objects.ranged(key, 0, 9)
-            if (
-                head.size != int(m.mp3["size"])
-                or b"".join(head.body) != ((folder / m.file).read_bytes()[:10])
-            ):
-                raise BatchProblem(4, f"{m.artist} - {m.title}: 올린 mp3가 달라요")
-        songs = [
+def _ask(tools: Tools, made: list[Made]) -> list[int] | None:
+    """이 곡들이 이 mp3 이름으로 지금 DB에 있나. 전부면 번호, 하나도 없으면 None.
+
+    Raises:
+        BatchProblem: 일부만 있다.
+    """
+    keys = [str(m.mp3["key"]) for m in made]
+    found = tools.lib.tracks_by_mp3(keys)
+    if len(found) == len(keys):
+        return [found[k] for k in keys]
+    if not found:
+        return None
+    raise BatchProblem(
+        4,
+        "일부 곡만 저장돼 멈췄어요. 원본 파일은 지우지 않았어요",
+        [f"{m.artist} - {m.title}" for m in made if m.mp3["key"] in found],
+    )
+
+
+def _ensure_file(work: jobs.Work, state: State, m: Made) -> Path:
+    """완성본이 작업 폴더에 없으면(날아감) 원본으로 다시 만든다. 이름이 같아야 한다."""
+    target = work.folder / m.file
+    art_file = work.folder / m.art_file
+    if target.exists() and art_file.exists():
+        return target
+    song = next(e for e in state.songs if e.key == m.key)
+    target, _, _, _ = _finish_mp3(song, m.lyrics or "", work.folder)
+    if _sha(target) != m.mp3["key"]:
+        raise BatchProblem(4, f"{m.artist} - {m.title}: 다시 만든 mp3가 달라요")
+    return target
+
+
+def _songs(work: jobs.Work, state: State) -> list[NewSong]:
+    out = []
+    for m in state.made:
+        _ensure_file(work, state, m)
+        out.append(
             NewSong(
                 m.title,
                 m.artist,
                 m.album,
-                (folder / m.art_file).read_bytes(),
+                (work.folder / m.art_file).read_bytes(),
                 m.art_mime,
                 m.duration_ms,
                 m.source,
@@ -409,50 +439,126 @@ def save(folder: Path, state: State, tools: Tools) -> State:
                 Mp3(**m.mp3),
                 [EditRow(**x) for x in m.edits],
             )
-            for m in state.made
-        ]
-        state.track_ids = tools.lib.add(songs)
+        )
+    return out
+
+
+def save(work: jobs.Work, state: State, tools: Tools) -> State:
+    """mp3를 모두 올리고 확인한 뒤 한 트랜잭션으로 DB에 쓴다(저장 규칙 넷)."""
+    if state.saving:  # 지난번 저장의 결과를 모른다: 먼저 DB에 묻는다
+        try:
+            ids = jobs.retry(
+                lambda: _ask(tools, state.made),
+                sleep=tools.sleep,
+                final=(BatchProblem,),
+                what="저장 확인",
+            )
+        except BatchProblem:
+            raise
+        except Exception as e:
+            raise BatchProblem(
+                4, "저장됐는지 아직 몰라요. 연결되면 다시 확인해요. 원본은 그대로예요"
+            ) from e
+        if ids is not None:
+            return _saved(work, state, ids)
+    keys = [str(m.mp3["key"]) for m in state.made]
+    try:
+        tools.lib.room(sum(int(m.mp3["size"]) for m in state.made))
+        state.uploading = keys
+        _write_state(work, state)  # 올리기 전에 이름을 적는다
+        for i, m in enumerate(state.made, 1):
+            tools.progress(
+                4, STEPS[3], i - 1, len(state.made), f"{m.artist} - {m.title}"
+            )
+            path = _ensure_file(work, state, m)
+            key = str(m.mp3["key"])
+            jobs.retry(
+                lambda key=key, path=path: tools.objects.put(key, path),
+                sleep=tools.sleep,
+                what="mp3 올리기",
+            )
+            # 올린 것을 앞 조금만 받아 크기와 자리를 본다(요청 하나)
+            head = tools.objects.ranged(key, 0, 9)
+            if (
+                head.size != int(m.mp3["size"])
+                or b"".join(head.body) != (path.read_bytes()[:10])
+            ):
+                raise BatchProblem(4, f"{m.artist} - {m.title}: 올린 mp3가 달라요")
+        songs = _songs(work, state)
     except BatchProblem:
-        _cancel(state, tools)
-        _write_state(folder, state)
+        _cancel(work, state, tools)
         raise
     except Refused as e:
-        _cancel(state, tools)
-        _write_state(folder, state)
+        _cancel(work, state, tools)
         raise BatchProblem(4, str(e)) from e
     except Exception as e:
-        _cancel(state, tools)
-        _write_state(folder, state)
+        _cancel(work, state, tools)
         raise BatchProblem(
             4, "저장하지 못해 이 묶음을 취소했어요. 다시 해 주세요"
         ) from e
+    state.saving = True
+    _write_state(work, state)  # 커밋 전에 적는다. 다시 켜면 먼저 묻는다
+    for attempt in range(_RETRIES):
+        try:
+            return _saved(work, state, tools.lib.add(songs))
+        except Refused as e:  # 규칙 위반: 커밋되지 않았다. 다시 하지 않는다
+            _cancel(work, state, tools)
+            raise BatchProblem(4, str(e)) from e
+        except Exception as e:  # 커밋됐는지 모른다
+            log.warning("저장 결과를 모름(%d/%d): %s", attempt + 1, _RETRIES, e)
+            try:
+                ids = jobs.retry(
+                    lambda: _ask(tools, state.made),
+                    sleep=tools.sleep,
+                    final=(BatchProblem,),
+                    what="저장 확인",
+                )
+            except BatchProblem:
+                raise
+            except Exception as asked:
+                raise BatchProblem(
+                    4,
+                    "저장됐는지 아직 몰라요. 연결되면 다시 확인해요. 원본은 그대로예요",
+                ) from asked
+            if ids is not None:
+                return _saved(work, state, ids)
+            tools.sleep(min(30.0, 2.0**attempt))  # 하나도 없다: 다시 저장한다
+    raise BatchProblem(4, "저장하지 못했어요. 원본은 그대로예요. 다시 해 주세요")
+
+
+def _saved(work: jobs.Work, state: State, ids: list[int]) -> State:
+    state.track_ids = ids
+    state.saving = False
+    state.uploading = []
     state.step = 4
-    _write_state(folder, state)
+    _write_state(work, state)
+    work.drop_files()  # 5~7단계는 중간 파일 없이 돈다
     return state
 
 
 # ── 5. 백업
-def back_up(folder: Path, state: State, tools: Tools) -> State:
-    """허깅페이스에 백업한다. 실패하면 조금 기다렸다 다시 한다."""
-    for attempt in range(1, _RETRIES + 1):
-        tools.progress(5, STEPS[4], attempt - 1, _RETRIES, "")
-        try:
-            archive.take(tools.lib, tools.objects, tools.bucket)
-            break
-        except Exception as e:
-            log.warning("백업 실패(%d/%d): %s", attempt, _RETRIES, e)
-            if attempt == _RETRIES:
-                raise BatchProblem(
-                    5, "백업하지 못했어요. 곡은 저장됐고, 원본 파일은 지우지 않았어요"
-                ) from e
-            tools.sleep(5 * attempt)
+def back_up(work: jobs.Work, state: State, tools: Tools) -> State:
+    """허깅페이스에 백업한다. 실패하면 간격을 늘리며 다시 한다."""
+    tools.progress(5, STEPS[4], 0, 1, "")
+    try:
+        jobs.retry(
+            lambda: archive.take(tools.lib, tools.objects, tools.bucket),
+            attempts=_RETRIES,
+            base=5.0,
+            sleep=tools.sleep,
+            what="백업",
+        )
+    except Exception as e:
+        raise BatchProblem(
+            5, "백업하지 못했어요. 곡은 저장됐고, 원본 파일은 지우지 않았어요"
+        ) from e
     state.step = 5
-    _write_state(folder, state)
+    _write_state(work, state)
     return state
 
 
 # ── 6. 대조
-def compare(folder: Path, state: State, tools: Tools) -> State:
+def compare(work: jobs.Work, state: State, tools: Tools) -> State:
     """오라클과 허깅페이스에서 다시 받아 곡과 mp3의 지문을 견준다."""
     problems: list[str] = []
     got = backup.read(tools.bucket)
@@ -482,25 +588,27 @@ def compare(folder: Path, state: State, tools: Tools) -> State:
             for k in ("title", "artist", "lyrics", "mp3_key", "sound_sha256")
         ):
             problems.append(f"{name}: 백업의 값이 달라요")
-        work = folder / f"check-{track_id}.mp3"
+        check = work.folder / f"check-{i}.mp3"
         for where, fetch in (
             ("오라클", lambda key=str(m.mp3["key"]): tools.objects.get(key)),
             ("백업", lambda key=str(m.mp3["key"]): got.file(key)),
         ):
             try:
-                work.write_bytes(fetch())
-                if mp3.sound(work) != m.mp3["sound"]:
+                check.write_bytes(fetch())
+                if mp3.sound(check) != m.mp3["sound"]:
                     problems.append(f"{name}: {where}의 mp3 소리가 달라요")
             except Exception:  # noqa: BLE001 - 받지 못한 것도 다른 것이다
                 problems.append(f"{name}: {where}에서 mp3를 받지 못했어요")
             finally:
-                work.unlink(missing_ok=True)
+                check.unlink(missing_ok=True)
     if problems:
         state.problems = problems
-        _write_state(folder, state)
+        _write_state(work, state)
         raise BatchProblem(6, "대조가 맞지 않아 원본 파일을 지우지 않았어요", problems)
+    state.problems = []
     state.step = 6
-    _write_state(folder, state)
+    _write_state(work, state)
+    work.drop_files()
     return state
 
 
@@ -512,23 +620,28 @@ def _allowed(path: Path) -> bool:
     return resolved.parent != Path("/Volumes")  # 디스크의 맨 위
 
 
-def clean(folder: Path, state: State, tools: Tools) -> State:
+def _remove(path: Path) -> None:
+    """원본 하나를 지운다(시험이 이 자리에서 프로세스를 끈다)."""
+    path.unlink()
+
+
+def clean(work: jobs.Work, state: State, tools: Tools) -> State:
     """1단계 목록의 파일을 지운다. 바뀐 파일은 두고 알린다. 휴지통에 넣지 않는다."""
     left: list[str] = []
     parents: set[Path] = set()
     for i, item in enumerate(state.inputs, 1):
         path = Path(item.path)
         tools.progress(7, STEPS[6], i - 1, len(state.inputs), path.name)
+        pair = path.with_name(f"._{path.name}")
         try:
-            if not path.exists():
-                continue
-            if path.stat().st_size != item.size or _sha(path) != item.sha256:
-                left.append(f"{path}: 고른 뒤 바뀌어 두었어요")
-                continue
-            path.unlink()
-            pair = path.with_name(f"._{path.name}")
+            if path.exists():
+                if path.stat().st_size != item.size or _sha(path) != item.sha256:
+                    left.append(f"{path}: 고른 뒤 바뀌어 두었어요")
+                    continue
+                _remove(path)
+            # 지우다 꺼졌다 켜지면 파일은 이미 없다. 짝과 폴더는 그래도 치운다
             if pair.is_file():
-                pair.unlink()
+                _remove(pair)
             parents.add(path.parent)
         except OSError as e:
             left.append(f"{path}: 지우지 못했어요({e.strerror})")
@@ -543,27 +656,35 @@ def clean(folder: Path, state: State, tools: Tools) -> State:
             left.append(f"{parent}: 폴더를 지우지 못했어요({e.strerror})")
     state.left = left
     state.step = 7
-    shutil.rmtree(folder, ignore_errors=True)
-    if folder.exists():
-        left.append(f"{folder}: 작업 폴더가 남았어요")
+    work.finish()
     return state
 
 
-def run(plan: Plan, tools: Tools, root: Path = WORK) -> State:
+def run(plan: Plan, tools: Tools) -> State:
     """일곱 단계를 차례로 한다. 멈추면 BatchProblem에 단계와 까닭이 있다."""
-    folder = root / new_id()
-    folder.mkdir(parents=True, mode=0o700)
+    work = jobs.Work(jobs.new_id(KIND), tools.jobs_dir, tools.work_dir).lock()
     try:
-        state = take(plan, folder, tools)
-        inspect(plan, tools)
-    except BatchProblem:
-        shutil.rmtree(folder, ignore_errors=True)  # 저장한 것이 없다
-        raise
-    return resume(folder, state, tools)
+        try:
+            state = take(plan, work, tools)
+            inspect(plan, tools)
+        except BatchProblem:
+            work.finish()  # 저장한 것이 없다
+            raise
+        return _go(work, state, tools)
+    finally:
+        work.release()
 
 
-def resume(folder: Path, state: State, tools: Tools) -> State:
-    """마친 단계 다음부터 한다."""
+def resume(id: str, tools: Tools) -> State:
+    """마친 단계 다음부터 한다. 다른 프로세스가 잡고 있으면 jobs.Busy."""
+    work = jobs.Work(id, tools.jobs_dir, tools.work_dir).lock()
+    try:
+        return _go(work, _read_state(work), tools)
+    finally:
+        work.release()
+
+
+def _go(work: jobs.Work, state: State, tools: Tools) -> State:
     if state.step < 3:
         changed = [
             i.path
@@ -572,31 +693,35 @@ def resume(folder: Path, state: State, tools: Tools) -> State:
         ]
         if changed:
             raise BatchProblem(
-                3, "고른 뒤 바뀐 파일이 있어요. 다시 골라 주세요", changed
+                3, "고른 뒤 바뀌었거나 없어진 파일이 있어요. 다시 골라 주세요", changed
             )
-        state = process(folder, state, tools)
+        state = process(work, state, tools)
     if state.step < 4:
-        state = save(folder, state, tools)
+        state = save(work, state, tools)
     if state.step < 5:
-        state = back_up(folder, state, tools)
+        state = back_up(work, state, tools)
     if state.step < 6:
-        state = compare(folder, state, tools)
-    return clean(folder, state, tools)
+        state = compare(work, state, tools)
+    return clean(work, state, tools)
 
 
-def abandon(folder: Path, tools: Tools) -> None:
-    """저장 전에 멈춘 작업 폴더를 치운다. 올린 mp3도 치운다. 저장한 뒤면 남긴다."""
+def abandon(id: str, tools: Tools) -> None:
+    """저장 전에 멈춘 묶음을 치운다. 올린 mp3도 치운다. 저장했거나 모르면 남긴다."""
+    work = jobs.Work(id, tools.jobs_dir, tools.work_dir).lock()
     try:
-        state = _read_state(folder)
-    except OSError, ValueError, TypeError:
-        shutil.rmtree(folder, ignore_errors=True)
-        return
-    if state.step >= 4:
-        raise BatchProblem(state.step, "저장한 묶음은 계속해야 해요")
-    _cancel(state, tools)
-    shutil.rmtree(folder, ignore_errors=True)
+        try:
+            state = _read_state(work)
+        except OSError, ValueError, TypeError:
+            work.finish()
+            return
+        if state.step >= 4 or state.saving:
+            raise BatchProblem(state.step, "저장한 묶음은 계속해야 해요")
+        _cancel(work, state, tools)
+        work.finish()
+    finally:
+        work.release()
 
 
-def load(folder: Path) -> State:
-    """작업 폴더의 진행."""
-    return _read_state(folder)
+def load(id: str, jobs_dir: Path | None = None) -> State:
+    """기록된 진행."""
+    return _read_state(jobs.Work(id, jobs_dir))
