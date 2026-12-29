@@ -509,23 +509,14 @@ def _songs(work: jobs.Work, state: State) -> list[NewSong]:
 
 
 def save(work: jobs.Work, state: State, tools: Tools) -> State:
-    """mp3를 모두 올리고 확인한 뒤 한 트랜잭션으로 DB에 쓴다(저장 규칙 넷)."""
-    if state.saving:  # 지난번 저장의 결과를 모른다: 먼저 DB에 묻는다
-        try:
-            ids = jobs.retry(
-                lambda: _ask(tools, state.made),
-                sleep=tools.sleep,
-                final=(BatchProblem,),
-                what="저장 확인",
-            )
-        except BatchProblem:
-            raise
-        except Exception as e:
-            raise BatchProblem(
-                4, "저장됐는지 아직 몰라요. 연결되면 다시 확인해요. 원본은 그대로예요"
-            ) from e
-        if ids is not None:
-            return _saved(work, state, ids)
+    """mp3를 모두 올리고 확인한 뒤 한 트랜잭션으로 DB에 쓴다(저장 규칙 넷).
+
+    "없다"는 답도 그 순간의 답이다. 결과를 모르는 시도가 한 번이라도 있었으면(이어
+    하기 포함) 거절을 받았을 때 바로 취소하지 않고 한 번 더 묻는다(`_refused`).
+    """
+    unsure = state.saving  # 지난번 저장의 결과를 모른다: 먼저 DB에 묻는다
+    if unsure and (ids := _asked(tools, state)) is not None:
+        return _saved(work, state, ids)
     keys = [str(m.mp3["key"]) for m in state.made]
     try:
         sizes = {str(m.mp3["key"]): int(m.mp3["size"]) for m in state.made}
@@ -555,9 +546,11 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
     except BatchProblem:
         _cancel(work, state, tools)
         raise
-    except (Refused, Full) as e:
+    except Full as e:
         _cancel(work, state, tools)
         raise BatchProblem(4, str(e)) from e
+    except Refused as e:
+        return _refused(work, state, tools, unsure, e)
     except Exception as e:
         _cancel(work, state, tools)
         raise BatchProblem(
@@ -568,29 +561,43 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
     for attempt in range(_RETRIES):
         try:
             return _saved(work, state, tools.lib.add(songs))
-        except Refused as e:  # 규칙 위반: 커밋되지 않았다. 다시 하지 않는다
-            _cancel(work, state, tools)
-            raise BatchProblem(4, str(e)) from e
+        except Refused as e:  # 규칙 위반: 처음 시도면 커밋되지 않았다
+            return _refused(work, state, tools, unsure, e)
         except Exception as e:  # 커밋됐는지 모른다
+            unsure = True
             log.warning("저장 결과를 모름(%d/%d): %s", attempt + 1, _RETRIES, e)
-            try:
-                ids = jobs.retry(
-                    lambda: _ask(tools, state.made),
-                    sleep=tools.sleep,
-                    final=(BatchProblem,),
-                    what="저장 확인",
-                )
-            except BatchProblem:
-                raise
-            except Exception as asked:
-                raise BatchProblem(
-                    4,
-                    "저장됐는지 아직 몰라요. 연결되면 다시 확인해요. 원본은 그대로예요",
-                ) from asked
-            if ids is not None:
+            if (ids := _asked(tools, state)) is not None:
                 return _saved(work, state, ids)
             tools.sleep(min(30.0, 2.0**attempt))  # 하나도 없다: 다시 저장한다
     raise BatchProblem(4, "저장하지 못했어요. 원본은 그대로예요. 다시 해 주세요")
+
+
+_UNKNOWN = "저장됐는지 아직 몰라요. 연결되면 다시 확인해요. 원본은 그대로예요"
+
+
+def _asked(tools: Tools, state: State) -> list[int] | None:
+    """DB에 묻는다. 묻지 못하면 "아직 몰라요"로 두고 기록을 남긴다(취소하지 않는다)."""
+    try:
+        return jobs.retry(
+            lambda: _ask(tools, state.made),
+            sleep=tools.sleep,
+            final=(BatchProblem,),
+            what="저장 확인",
+        )
+    except BatchProblem:
+        raise
+    except Exception as e:
+        raise BatchProblem(4, _UNKNOWN) from e
+
+
+def _refused(
+    work: jobs.Work, state: State, tools: Tools, unsure: bool, e: Refused
+) -> State:
+    """거절. 앞의 시도 결과를 몰랐으면 한 번 더 묻는다(뒤늦게 도착한 커밋)."""
+    if unsure and (ids := _asked(tools, state)) is not None:
+        return _saved(work, state, ids)
+    _cancel(work, state, tools)
+    raise BatchProblem(4, str(e)) from e
 
 
 def _saved(work: jobs.Work, state: State, ids: list[int]) -> State:

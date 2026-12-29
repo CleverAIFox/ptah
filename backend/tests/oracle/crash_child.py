@@ -9,7 +9,8 @@ DB 커밋(add, edit, delete, undo), 원본 파일 지우기.
 
 mp3 바꾸기(replace)는 저장 뒤 백업, 대조, 고른 파일 지우기까지 한 번에 한다.
 
-인자는 JSON 하나다: root, scenario, phase(do|recover), crash_at(없으면 끝까지), ids, cs.
+인자는 JSON 하나다: root, scenario, phase(do|recover), crash_at(없으면 끝까지), ids, cs,
+late(첫 커밋의 답을 잃고, 물은 직후 그 커밋이 도착한다. 세션 둘).
 끝까지 가면 지난 지점 수를 root/points.txt에 적는다.
 """
 
@@ -106,6 +107,86 @@ pool = oracledb.create_pool(
     max=4,
 )
 lib = Library(pool.acquire, schema=OWNER)
+
+
+# ── 뒤늦게 도착하는 커밋(late): 진짜 DB 세션 둘
+class Held:
+    """첫 쓰기의 연결. 커밋을 붙잡아 두고 답 대신 오류를 낸다(다른 세션엔 안 보임)."""
+
+    def __init__(self, conn: oracledb.Connection) -> None:
+        self.conn = conn
+
+    def cursor(self) -> oracledb.Cursor:
+        return self.conn.cursor()
+
+    def commit(self) -> None:
+        late["held"] = self.conn
+        raise oracledb.OperationalError("시험: 커밋 응답을 잃음")
+
+    def rollback(self) -> None:
+        if late.get("held") is not self.conn:
+            self.conn.rollback()
+
+    def close(self) -> None:
+        if late.get("held") is not self.conn:
+            self.conn.close()
+
+
+late: dict[str, object] = {"armed": False}
+
+
+def note(event: str) -> None:
+    with (root / "late.txt").open("a", encoding="utf-8") as f:
+        f.write(event + "\n")
+
+
+if args.get("late"):
+
+    def connect() -> object:
+        if late["armed"]:
+            late["armed"] = False
+            return Held(pool.acquire())
+        return pool.acquire()
+
+    lib = Library(connect, schema=OWNER)  # type: ignore[arg-type]
+
+    def arm(name: str) -> None:
+        real = getattr(lib, name)
+
+        def first(*a: object, **k: object) -> object:
+            if "used" not in late:
+                late["used"] = name
+                late["armed"] = True
+            try:
+                return real(*a, **k)
+            except Exception as e:
+                note(f"{name}: {type(e).__name__}")
+                raise
+
+        setattr(lib, name, first)
+
+    def asked(name: str) -> None:
+        real = getattr(lib, name)
+
+        def ask(*a: object, **k: object) -> object:
+            out = real(*a, **k)  # 다른 세션: 아직 "없음"
+            held = late.get("held")
+            if isinstance(held, oracledb.Connection) and "arrived" not in late:
+                undone = isinstance(out, dict) and out.get("undone_at") is not None
+                none = not out or (late["used"] == "undo" and not undone)
+                note(f"물음: {'없음' if none else '있음'}")
+                held.commit()  # 물은 직후 앞의 커밋이 도착한다
+                held.close()
+                late["arrived"] = True
+                note("도착")
+            return out
+
+        setattr(lib, name, ask)
+
+    for name in ("add", "edit", "delete", "undo"):
+        arm(name)
+    for name in ("change_set", "tracks_by_mp3"):
+        asked(name)
 objects = DirObjects(root / "objects")
 bucket = backup.DirBucket(root / "hf")
 where = edits.Where(root / "jobs", root / "work", lambda _s: None)
