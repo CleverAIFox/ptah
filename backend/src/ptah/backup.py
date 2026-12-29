@@ -17,6 +17,9 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
+import time
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -25,6 +28,13 @@ from typing import Any, Protocol
 
 FORMAT = 1
 KEEP = 30
+# 한 앱 안에서 백업은 한 번에 하나만 쓴다. 정리가 다른 백업이 막 올린 것을 지우지 않게
+_WRITING = threading.Lock()
+# 이 앱이 최근에 쓴 manifest. 허깅페이스 목록은 늦게 보일 수 있어 정리할 때 이것도 센다
+RECENT_SEC = 3600
+_recent: weakref.WeakKeyDictionary[Any, dict[str, tuple[float, dict[str, Any]]]] = (
+    weakref.WeakKeyDictionary()
+)
 BUCKET = "ptah-backup"
 TOKEN_NAME = "ptah-hf-token"
 
@@ -198,6 +208,19 @@ def write(
     Raises:
         BackupError: 받은 파일의 지문이 다르다.
     """
+    with _WRITING:
+        return _write(bucket, tables, file_keys, fetch, stamp=stamp, keep=keep)
+
+
+def _write(
+    bucket: Bucket,
+    tables: Mapping[str, Iterable[Mapping[str, object]]],
+    file_keys: set[str],
+    fetch: Callable[[str], bytes],
+    *,
+    stamp: str | None,
+    keep: int,
+) -> str:
     stamp = stamp or stamp_now()
     have = bucket.list("files/")
     sizes: dict[str, int] = {}
@@ -238,8 +261,13 @@ def write(
     name = f"manifests/{stamp}.json"
     body = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=1).encode()
     bucket.put([(body, name)])
-    # 목록은 늦게 보일 수 있다(허깅페이스). 방금 올린 manifest는 목록과 상관없이 지킨다
-    prune(bucket, keep, fresh={name: manifest})
+    # 목록은 늦게 보일 수 있다(허깅페이스). 최근에 쓴 manifest는 목록과 상관없이 지킨다
+    now = time.monotonic()
+    mine = _recent.setdefault(bucket, {})
+    mine[name] = (now, manifest)
+    for n in [n for n, (at, _) in mine.items() if now - at > RECENT_SEC]:
+        del mine[n]
+    prune(bucket, keep, fresh={n: m for n, (_, m) in mine.items()})
     return name
 
 
@@ -252,14 +280,17 @@ def prune(
 ) -> list[str]:
     """최근 keep개만 남기고, 남은 manifest가 가리키지 않는 표와 파일을 지운다.
 
-    `fresh`는 방금 올린 manifest(경로와 내용)다. 버킷의 목록에 아직 보이지 않아도
-    있는 것으로 센다. 목록이 늦게 보이는 저장소에서 방금 올린 표와 파일을 지우지 않는다.
+    `fresh`는 이 앱이 최근에 올린 manifest(경로와 내용)다. 버킷의 목록에 아직
+    보이지 않아도 있는 것으로 센다. 다른 백업이 한창 올리는 중인 것은 `write`의
+    잠금이 막는다(한 앱 안에서 백업은 한 번에 하나).
     """
     fresh = dict(fresh or {})
     names = sorted(set(_manifests(bucket)) | set(fresh))
     gone = names[:-keep] if len(names) > keep else []
     if gone:
-        bucket.delete([n for n in gone if n not in fresh])
+        bucket.delete(gone)
+        for n in gone:
+            fresh.pop(n, None)
     kept = [
         fresh[n] if n in fresh else json.loads(bucket.get(n)) for n in names[-keep:]
     ]
