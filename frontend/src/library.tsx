@@ -1066,7 +1066,14 @@ function EditOne({
 							{mp3 ? (
 								<span className="flex items-center gap-1.5">
 									<MusicIcon className="size-3.5 shrink-0" />
-									<span className="min-w-0 flex-1 truncate">{mp3.name}</span>
+									<span className="min-w-0 flex-1 truncate">
+										{mp3.name}
+										{mp3.quality && (
+											<span className="text-muted-foreground block text-xs">
+												{mp3.quality}
+											</span>
+										)}
+									</span>
 									{mp3.seconds !== null && (
 										<span className="text-muted-foreground tabular-nums">
 											{clock(mp3.seconds)}

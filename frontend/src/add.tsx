@@ -343,7 +343,14 @@ export function Add({
 													{!has("mp3") ? (
 														<Wait />
 													) : s.mp3 ? (
-														<Ok />
+														<>
+															<Ok />
+															{s.quality && (
+																<div className="text-muted-foreground mt-0.5 text-[13px]">
+																	{s.quality}
+																</div>
+															)}
+														</>
 													) : (
 														<Missing />
 													)}

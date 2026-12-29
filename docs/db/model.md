@@ -93,7 +93,7 @@ erDiagram
 | | `mp3_bytes` | `NUMBER(12)` | 아님 | > 0. 용량 셈에 쓴다 |
 | | `mp3_ms` | `NUMBER(10)` | 아님 | `abs(duration_ms - mp3_ms) < 1000` |
 | | `mp3_tags` | `CHAR(64)` | 아님 | 완성본에 쓴 태그 값의 지문 |
-| | `sound_sha256` | `CHAR(64)` | 아님 | 소리 부분(태그 뺀) 지문 |
+| | `sound_sha256` | `CHAR(64)` | 아님 | 소리 부분(태그 뺀) 지문. 첫 프레임 Xing/Info 머리말의 인코더 이름표 9바이트와 머리말 CRC 2바이트는 0으로 보고 셈한다(이름표가 LAME, Lavf, Lavc로 시작할 때). 그래서 이름표만 다른 같은 소리는 지문이 같다(ADR-0014 인코더 표시) |
 | | `created_at`, `updated_at` | `TIMESTAMP(6)` | 아님 | UTC. `updated_at`은 트리거 |
 | | `deleted_at` | `TIMESTAMP(6)` | 널 | 지운 때. 7일 뒤 완전히 지운다 |
 | `playlist` | `playlist_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |

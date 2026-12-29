@@ -608,10 +608,10 @@ def create_app(
         if path is None:
             return None
         try:
-            seconds = mp3_seconds(path)
+            seconds, quality = mp3_seconds(path), mp3.quality(path)
         except Exception:  # noqa: BLE001 - 읽지 못하는 파일은 이름만
-            seconds = None
-        return {"name": path.name, "seconds": seconds}
+            seconds, quality = None, None
+        return {"name": path.name, "seconds": seconds, "quality": quality}
 
     @app.post("/api/edit/drop")
     def drop_to(body: DropTo) -> dict[str, object]:
