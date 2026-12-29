@@ -159,6 +159,11 @@ def main() -> int:
         "soxr",
         "--hidden-import",
         "soundfile",
+        # 오라클 thin 모드는 cryptography를 실행 중에 불러온다(정적 분석이 못 찾음)
+        "--collect-submodules",
+        "cryptography",
+        "--collect-all",
+        "oracledb",
         "--collect-data",
         "ptah",
         "--collect-all",
