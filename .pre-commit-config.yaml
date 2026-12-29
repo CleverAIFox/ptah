@@ -62,3 +62,11 @@ repos:
         # CI(node.yml)처럼 frontend 안에서 돌린다(#128). 인자는 원래 훅의 것과 같다.
         entry: bash -c 'cd "frontend" && exec biome check --write --files-ignore-unknown=true --no-errors-on-unmatched "${@#frontend/}"' --
         files: ^frontend/.*\.(jsx?|tsx?|c(js|ts)|m(js|ts)|jsonc?|css)$
+  # 캐시와 Finder 찌꺼기는 공개 저장소에 올리지 않는다(#58에 .pyc가 올라감). --all-files라 이미 추적 중인 것도 잡는다.
+  - repo: local
+    hooks:
+      - id: no-cache-or-finder-files
+        name: no cache or Finder files tracked
+        entry: "캐시나 Finder 파일입니다. git rm --cached로 빼고 .gitignore에 넣으세요"
+        language: fail
+        files: (^|/)(__pycache__/|\.DS_Store$|\._)|\.pyc$

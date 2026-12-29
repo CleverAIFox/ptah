@@ -7,3 +7,6 @@
 .tmp/
 # 앱을 만들 때 생기는 것(backend/packaging/build.py). 올리지 않는다
 backend/.build/
+# 파이썬 캐시. 올리지 않는다(just check가 추적 파일에서 막는다)
+__pycache__/
+*.pyc
