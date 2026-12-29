@@ -85,6 +85,37 @@ def test_offline_is_not_an_empty_library(parts) -> None:  # noqa: ANN001
     )
 
 
+def _dropped() -> Exception:
+    """풀의 연결이 이미 끊겼을 때 Library가 내는 오류(실제 Wi-Fi 시험의 모양)."""
+    import oracledb
+
+    try:
+        try:
+            raise oracledb.DatabaseError(
+                "DPY-4011: the database or network closed the connection"
+            )
+        except oracledb.DatabaseError:
+            raise oracledb.InterfaceError("DPY-1001: not connected to database")  # noqa: B904
+    except oracledb.InterfaceError as e:
+        return e
+
+
+def test_a_dropped_connection_reads_as_offline(parts, monkeypatch) -> None:  # noqa: ANN001
+    ctx, _ = parts
+    c = client_for(parts)
+
+    def drop(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        raise _dropped()
+
+    monkeypatch.setattr(ctx.lib, "status", drop)
+    got = c.get("/api/status")
+    assert got.status_code == 503 and got.json()["offline"] is True
+    monkeypatch.setattr(server.edits, "edit", drop)
+    c.post("/api/edit", json={"ids": [1], "artist": "을"})
+    job = wait(c, lambda j: j["code"] is not None, "job")
+    assert job["code"] == 1 and job["message"] == "인터넷에 연결되지 않았어요"
+
+
 def test_waking_state_is_shown(parts) -> None:  # noqa: ANN001
     ctx, _ = parts
     gate = {"go": False}

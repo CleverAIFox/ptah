@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import atexit
 import base64
+import errno
 import io
 import logging
 import os
 import shutil
+import socket
 import stat
 import time
 import zipfile
@@ -122,6 +124,36 @@ def _is_offline(e: oracledb.Error) -> bool:
     text = str(e)
     # DPY-6005: 붙지 못함, DPY-4011: 연결이 끊김, ORA-12170: 시간 초과
     return any(code in text for code in ("DPY-6005", "DPY-4011", "ORA-12170"))
+
+
+_NET_ERRNOS = {
+    errno.EADDRNOTAVAIL,
+    errno.ENETDOWN,
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.ETIMEDOUT,
+}
+
+
+def is_offline(e: BaseException | None) -> bool:
+    """오류의 사슬(원인과 맥락) 어디에든 인터넷 끊김이 있으면 참.
+
+    풀에서 받은 연결이 이미 끊겼으면 오류는 SQL을 돌릴 때 나고(DPY-4011),
+    되돌리기에서 다른 오류(DPY-1001)가 그것을 덮는다. 그래서 사슬을 따라간다.
+    """
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, Offline):
+            return True
+        if isinstance(e, oracledb.Error) and _is_offline(e):
+            return True
+        if isinstance(e, ConnectionError | socket.gaierror):
+            return True
+        if isinstance(e, OSError) and e.errno in _NET_ERRNOS:
+            return True
+        e = e.__cause__ or e.__context__
+    return False
 
 
 def _is_stopped(e: oracledb.Error) -> bool:
