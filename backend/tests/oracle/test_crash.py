@@ -338,3 +338,92 @@ def test_undo_sent_twice_reverts_once(
     assert not edits.undo(lib, objects, second, where).already
     assert edits.undo(lib, objects, second, where).already
     assert {r["album"] for r in lib.songs()} == {"첫 수정"}
+
+
+@pytest.mark.parametrize("scenario", ["add", "edit", "replace", "delete", "undo"])
+def test_late_commit_after_asking_ends_like_one_go(
+    scenario: str, lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
+) -> None:
+    """커밋 답을 잃음 → 다른 세션으로 물으니 "없음" → 그 직후 앞의 커밋이 도착.
+
+    다시 저장하면 규칙(유일 제약)에 걸린다. 그때 한 번 더 물어 저장된 것을 보고
+    이어 가야 한 번에 끝낸 것과 같다. 전에는 곡 추가가 "이미 있어요"만 되풀이했고,
+    수정·삭제는 저장됐는데 실패라 하고 기록을 지웠다. 진짜 DB 세션 둘로 본다.
+    """
+    root = tmp_path / "r"
+    args = _start(scenario, root, lib, oracle_owner)
+    assert _child({**args, "phase": "do"}) == 0
+    want = _state(root, lib)
+    args = _start(scenario, root, lib, oracle_owner)
+    assert _child({**args, "phase": "do", "late": True}) == 0
+    events = (root / "late.txt").read_text().splitlines()
+    assert events[:3] == [f"{_write(scenario)}: OperationalError", "물음: 없음", "도착"]
+    assert _state(root, lib) == want
+
+
+def _write(scenario: str) -> str:
+    return {"replace": "edit"}.get(scenario, scenario)
+
+
+class Died(BaseException):
+    """커밋 직후 프로세스가 죽음(뒷정리 없이)."""
+
+
+def _dies_after(lib: Library, name: str) -> None:
+    real = getattr(lib, name)
+
+    def once(*a: object, **k: object) -> object:
+        setattr(lib, name, real)
+        real(*a, **k)  # 커밋은 됐다
+        raise Died
+
+    setattr(lib, name, once)
+
+
+def _stale_once(lib: Library, name: str, empty: object) -> None:
+    """다시 켠 뒤 첫 물음은 옛 답("없음")을 받는다. 그 뒤로는 참이다."""
+    real = getattr(lib, name)
+
+    def once(*a: object, **k: object) -> object:
+        setattr(lib, name, real)
+        return empty
+
+    setattr(lib, name, once)
+
+
+def test_resumed_add_refused_asks_again(
+    lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
+) -> None:
+    """이어 하기도 결과를 모르는 시도다: 거절을 받으면 다시 물어 이어 간다."""
+    from ptah import batch
+
+    root = tmp_path / "r"
+    _start("add", root, lib, oracle_owner)
+    tools = _tools(lib, root)
+    _dies_after(lib, "add")
+    with pytest.raises(Died):
+        batch.run(_picked(root / "in").plan(), tools)
+    (id,) = batch.pending(root / "jobs")
+    _stale_once(lib, "tracks_by_mp3", {})
+    assert batch.resume(id, tools).step == 7
+    got = _state(root, lib)
+    assert len(got["db"]["track"]) == 2 and got["records"] == []
+    assert got["originals"] == ["없음"]
+
+
+def test_resumed_edit_refused_asks_again(
+    lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
+) -> None:
+    root = tmp_path / "r"
+    args = _start("edit", root, lib, oracle_owner)
+    where = edits.Where(root / "jobs", root / "work", lambda _s: None)
+    objects = DirObjects(root / "objects")
+    _dies_after(lib, "edit")
+    with pytest.raises(Died):
+        edits.edit(lib, objects, args["ids"], Change(artist="새가수"), where=where)
+    _stale_once(lib, "change_set", None)
+    edits.recover(lib, objects, where)
+    rows = lib.songs()
+    assert {r["artist"] for r in rows} == {"새가수"}
+    assert all(r["mp3_key"] in objects.list() for r in rows)  # 새 mp3를 지우지 않았다
+    assert len(list((root / "jobs").glob("*.json"))) == 1  # 백업을 기다린다

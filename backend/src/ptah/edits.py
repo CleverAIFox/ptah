@@ -278,13 +278,36 @@ def _drop(
         log.warning("mp3를 치우지 못함: %s", e)
 
 
+def _attempt(work: jobs.Work, record: dict[str, Any]) -> bool:
+    """커밋을 시도한다고 기록에 적는다. 앞서 결과를 모르는 시도가 있었으면 참.
+
+    다시 켜서 이어 할 때 기록에 남은 시도도 센다(그 커밋이 뒤늦게 도착할 수 있다).
+    """
+    before = bool(record.get("tried"))
+    record["tried"] = True
+    work.save(record)
+    return before
+
+
+def _ask(asked: Callable[[], bool], where: Where) -> bool:
+    try:
+        return jobs.retry(asked, sleep=where.sleep, what="저장 확인")
+    except Exception as e:
+        raise EditProblem(UNKNOWN) from e
+
+
 def _commit(
     act: Callable[[], object],
     asked: Callable[[], bool],
     where: Where,
     attempts: int = 3,
+    unsure: bool = False,
 ) -> None:
     """DB에 쓴다. 저장됐는지 모르면 먼저 묻고, 안 됐으면 다시 쓴다.
+
+    "없다"는 답도 그 순간의 답이다. 앞의 커밋이 뒤늦게 도착하면 다시 쓴 것이 규칙에
+    걸린다. 그래서 결과를 모르는 시도가 한 번이라도 있었으면(`unsure`, 이어 하기 포함)
+    거절을 받았을 때 한 번 더 묻는다. 저장돼 있으면 성공이다.
 
     Raises:
         Refused: 규칙 위반. 커밋되지 않았다.
@@ -295,14 +318,13 @@ def _commit(
             act()
             return
         except Refused:
+            if unsure and _ask(asked, where):
+                return  # 앞의 커밋이 뒤늦게 도착했다
             raise
         except Exception as e:  # 커밋됐는지 모른다
+            unsure = True
             log.warning("저장 결과를 모름(%d/%d): %s", n + 1, attempts, e)
-            try:
-                done = jobs.retry(asked, sleep=where.sleep, what="저장 확인")
-            except Exception as again:
-                raise EditProblem(UNKNOWN) from again
-            if done:
+            if _ask(asked, where):
                 return
             where.sleep(min(30.0, 2.0**n))
     raise EditProblem(UNKNOWN)
@@ -432,13 +454,14 @@ def _edit(
             raise EditProblem(str(e)) from e
         raise
     record["step"] = "저장"
-    work.save(record)  # 커밋 전에 적는다. 다시 켜면 이 번호로 묻는다
+    unsure = _attempt(work, record)  # 커밋 전에 적는다. 다시 켜면 이 번호로 묻는다
     mp3s = {t: m.mp3 for t, m in made.items()}
     try:
         _commit(
             lambda: lib.edit(record["ids"], change, mp3s, edits, cs),
             lambda: lib.change_set(cs) is not None,
             where,
+            unsure=unsure,
         )
     except Refused as e:  # 규칙 위반: 커밋되지 않았다
         _drop(lib, objects, where, work.id, record["uploading"])
@@ -511,11 +534,13 @@ def _delete(lib: Library, work: jobs.Work, record: dict[str, Any], where: Where)
     cs = int(record["change_set_id"])
     if lib.change_set(cs) is not None:
         return _saved(work, record)  # 커밋은 됐고 응답만 잃었다. 다시 쓰지 않는다
+    unsure = _attempt(work, record)
     try:
         _commit(
             lambda: lib.delete(record["ids"], cs),
             lambda: lib.change_set(cs) is not None,
             where,
+            unsure=unsure,
         )
     except Refused as e:
         work.finish()
@@ -564,7 +589,8 @@ def _undo(
 
     if record["step"] == "저장":
         try:
-            _commit(lambda: got.append(lib.undo(cs)), asked, where)
+            unsure = _attempt(work, record)
+            _commit(lambda: got.append(lib.undo(cs)), asked, where, unsure=unsure)
         except Refused as e:
             work.finish()
             raise EditProblem(str(e)) from e
