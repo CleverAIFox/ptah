@@ -131,8 +131,7 @@ export function App() {
 				const j = await api.job().catch(() => null);
 				setJob(j);
 				if (!j || j.code !== null) {
-					if (j?.message)
-						say(j.message, j.code === 0 && j.command !== "다운로드");
+					if (j?.message) say(j.message);
 					await load();
 					return;
 				}

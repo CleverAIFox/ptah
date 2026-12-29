@@ -53,6 +53,7 @@ let status: Status;
 let songs: Song[] = SONGS;
 let calls: { path: string; body: unknown }[];
 let plan: Plan;
+let jobs: unknown[] = [];
 
 function serve() {
 	vi.stubGlobal(
@@ -75,7 +76,8 @@ function serve() {
 			if (path === "/api/edit") return json({ command: "수정" });
 			if (path === "/api/playlists")
 				return json([{ id: 9, name: "출근길", tracks: [2] }]);
-			if (path === "/api/jobs/current") return json(null);
+			if (path === "/api/jobs/current")
+				return json(jobs.length > 1 ? jobs.shift() : (jobs[0] ?? null));
 			if (path === "/api/app") return json({ app: false });
 			if (path.startsWith("/api/songs/"))
 				return json({
@@ -96,6 +98,7 @@ beforeEach(() => {
 	songs = SONGS;
 	calls = [];
 	plan = EMPTY_PLAN;
+	jobs = [];
 	serve();
 });
 
@@ -160,6 +163,28 @@ describe("보관함", () => {
 				id: 1,
 			}),
 		);
+	});
+	it("일이 끝난 알림에는 되돌리기를 붙이지 않는다", async () => {
+		const job = {
+			command: "수정",
+			step: 0,
+			stage: "",
+			current: "",
+			done: 0,
+			total: 1,
+			problems: [],
+			message: "",
+			left: [],
+		};
+		jobs = [
+			{ ...job, code: null },
+			{ ...job, code: 0, message: "수정했어요" },
+		];
+		render(<App />);
+		expect((await screen.findAllByText("수정했어요")).length).toBeGreaterThan(
+			0,
+		);
+		expect(screen.queryByText("되돌리기")).toBeNull();
 	});
 	it("⌘Z는 보이는 되돌리기의 번호를 보낸다", async () => {
 		status = { ...READY, undo: { id: 7, kind: "수정", songs: 2 } };
