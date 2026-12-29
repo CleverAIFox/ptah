@@ -50,6 +50,7 @@ const READY: Status = {
 const EMPTY_PLAN: Plan = { version: 1, songs: [], files: [], refused: [] };
 
 let status: Status;
+let songs: Song[] = SONGS;
 let calls: { path: string; body: unknown }[];
 let plan: Plan;
 
@@ -62,7 +63,11 @@ function serve() {
 			const json = (v: unknown, s = 200) =>
 				new Response(JSON.stringify(v), { status: s });
 			if (path === "/api/status") return json(status);
-			if (path === "/api/songs") return json(SONGS);
+			if (path === "/api/songs") return json(songs);
+			if (path === "/api/edit/mp3") return json(null);
+			if (path === "/api/edit/mp3/pick")
+				return json({ name: "새 녹음.mp3", seconds: 200 });
+			if (path === "/api/edit") return json({ command: "수정" });
 			if (path === "/api/playlists")
 				return json([{ id: 9, name: "출근길", tracks: [2] }]);
 			if (path === "/api/jobs/current") return json(null);
@@ -83,6 +88,7 @@ function serve() {
 
 beforeEach(() => {
 	status = READY;
+	songs = SONGS;
 	calls = [];
 	plan = EMPTY_PLAN;
 	serve();
@@ -177,6 +183,60 @@ describe("보관함", () => {
 		};
 		render(<App />);
 		expect(await screen.findByText(/mp3가 19.2GB예요/)).toBeTruthy();
+	});
+	it("지어낸 40곡을 찾아 ⌘A로 고르고 가수를 바꾸면 40곡을 보낸다", async () => {
+		songs = Array.from({ length: 40 }, (_, i) =>
+			song(100 + i, `노래 ${String(i).padStart(2, "0")}`, "갑가수"),
+		);
+		status = { ...READY, songs: 40 };
+		render(<App />);
+		await screen.findByText("노래 00");
+		fireEvent.change(screen.getByLabelText("곡명, 가수, 앨범 검색"), {
+			target: { value: "노래" },
+		});
+		fireEvent.keyDown(document.body, { key: "a", metaKey: true });
+		expect(await screen.findByText("40곡 선택")).toBeTruthy();
+		const side = screen.getByRole("complementary", { name: "고른 노래들" });
+		fireEvent.click(within(side).getByText("수정"));
+		const dialog = await screen.findByRole("dialog");
+		fireEvent.change(within(dialog).getByLabelText("가수"), {
+			target: { value: "갑, 을" },
+		});
+		// 가수가 여럿이면 미리 보기에서 눈에 띈다
+		expect(
+			within(dialog).getAllByTitle("가수가 여럿이에요(쉼표로 나뉨)"),
+		).toHaveLength(40);
+		fireEvent.click(within(dialog).getByText("40곡 저장"));
+		await waitFor(() => {
+			const body = calls.find((c) => c.path === "/api/edit")?.body as {
+				ids: number[];
+				artist: string;
+			};
+			expect(body.ids).toHaveLength(40);
+			expect(body.artist).toBe("갑, 을");
+		});
+	});
+	it("한 곡 수정 창에서 고른 mp3를 함께 보낸다", async () => {
+		render(<App />);
+		fireEvent.click(await screen.findByText("가을 편지"));
+		const more = await screen.findByLabelText("더 보기");
+		fireEvent.click(more); // 메뉴를 연다
+		fireEvent.click(await screen.findByRole("menuitem", { name: "수정" }));
+		const dialog = await screen.findByRole("dialog", { name: "노래 수정" });
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/edit/drop")?.body).toEqual({
+				edit: true,
+			}),
+		);
+		fireEvent.click(within(dialog).getByText("파일 고르기"));
+		expect(await within(dialog).findByText("새 녹음.mp3")).toBeTruthy();
+		fireEvent.click(within(dialog).getByText("저장"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/edit")?.body).toEqual({
+				ids: [1],
+				mp3: true,
+			}),
+		);
 	});
 	it("정리가 알린 것을 보인다", async () => {
 		status = {

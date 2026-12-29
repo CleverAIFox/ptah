@@ -118,7 +118,12 @@ export type Change = {
 	source?: "애플" | "벅스";
 	lyrics?: string;
 	art?: string;
+	/** 수정 창에서 고른 mp3로 바꾼다(한 곡만). 파일은 서버가 들고 있다 */
+	mp3?: boolean;
 };
+
+/** 수정 창에서 고른 새 mp3 */
+export type NewMp3 = { name: string; seconds: number | null };
 
 export type OneSong = {
 	title: string;
@@ -177,6 +182,12 @@ export const api = {
 	play: (id: number) => `/api/play/${id}`,
 	edit: (ids: number[], change: Change) =>
 		call<Started>("/api/edit", { ids, ...change }),
+	// 수정 창이 열려 있는 동안 창에 놓은 mp3는 그 창의 mp3 칸으로 간다
+	dropToEdit: (edit: boolean) =>
+		call<{ ok: boolean }>("/api/edit/drop", { edit }),
+	pickMp3: () => call<NewMp3 | null>("/api/edit/mp3/pick", {}),
+	chosenMp3: () => call<NewMp3 | null>("/api/edit/mp3"),
+	clearMp3: () => call<{ ok: boolean }>("/api/edit/mp3/clear", {}),
 	remove: (ids: number[]) => call<{ undo: number }>("/api/delete", { ids }),
 	// 화면이 본 그 번호를 보낸다. 두 번 보내도 한 번만 되돌린다(ADR-0014)
 	undo: (id: number) =>

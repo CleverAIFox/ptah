@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from . import batch, edits, golden, mp3
 from .context import Context
-from .ingest import Basket, Entry, Problem, parse_length, view
+from .ingest import Basket, Entry, Problem, mp3_seconds, parse_length, view
 from .judge import JUDGE_VERSION, undo
 from .layout import LAYOUT_VERSION, space
 from .library import DB_WARN, Change, EditRow, LibraryProblem
@@ -150,6 +150,13 @@ class EditBody(BaseModel):
     source: Literal["애플", "벅스"] | None = None
     lyrics: str | None = None
     art: str | None = None
+    mp3: bool = False  # 수정 창에서 고른 mp3로 바꾼다(한 곡만)
+
+
+class DropTo(BaseModel):
+    """창에 놓은 파일이 갈 곳. 수정 창이 열려 있으면 그 창의 mp3 칸이다."""
+
+    edit: bool
 
 
 class Name(BaseModel):
@@ -318,6 +325,19 @@ def create_app(
     hosts, origins = _names(port)
     basket = Basket()
     app.state.basket = basket
+    # 수정 창의 mp3 칸: 창이 열려 있는 동안 놓은 mp3는 넣기 바구니가 아니라 여기로 간다
+    swap: dict[str, Path | None] = {"mp3": None}
+    app.state.drop_to_edit = False
+
+    def dropped(paths: list[Path]) -> None:
+        mp3s = [p for p in paths if p.suffix.lower() == ".mp3"]
+        if app.state.drop_to_edit:
+            if mp3s:
+                swap["mp3"] = mp3s[0]
+            return
+        basket.add_paths(paths)
+
+    app.state.dropped = dropped
     jobs: dict[str, Job | None] = {"job": None}
     lock = threading.Lock()
     stop = threading.Event()
@@ -583,10 +603,45 @@ def create_app(
             lyrics=body.lyrics,
         )
 
+    def swap_view() -> dict[str, object] | None:
+        path = swap["mp3"]
+        if path is None:
+            return None
+        try:
+            seconds = mp3_seconds(path)
+        except Exception:  # noqa: BLE001 - 읽지 못하는 파일은 이름만
+            seconds = None
+        return {"name": path.name, "seconds": seconds}
+
+    @app.post("/api/edit/drop")
+    def drop_to(body: DropTo) -> dict[str, object]:
+        """수정 창이 열리고 닫힐 때. 열 때 지난번에 고른 mp3를 비운다."""
+        app.state.drop_to_edit = body.edit
+        swap["mp3"] = None
+        return {"ok": True}
+
+    @app.post("/api/edit/mp3/pick")
+    def pick_mp3() -> dict[str, object] | None:
+        if paths := choose_files("바꿀 mp3를 고르세요", ("mp3",)):
+            swap["mp3"] = paths[0]
+        return swap_view()
+
+    @app.get("/api/edit/mp3")
+    def chosen_mp3() -> dict[str, object] | None:
+        return swap_view()
+
+    @app.post("/api/edit/mp3/clear")
+    def clear_mp3() -> dict[str, object]:
+        swap["mp3"] = None
+        return {"ok": True}
+
     @app.post("/api/edit")
     def edit(body: EditBody) -> dict[str, object]:
         """여러 곡을 고친다. mp3를 다시 만드는 일이라 일로 띄운다."""
         change = guard(lambda: _change(body))
+        new_mp3 = swap["mp3"] if body.mp3 else None
+        if body.mp3 and (new_mp3 is None or len(body.ids) != 1):
+            raise HTTPException(400, "mp3는 한 곡씩, 파일을 고른 뒤 바꿔요")
 
         def run(job: Job) -> int:
             c = ctx()
@@ -598,7 +653,11 @@ def create_app(
                 change,
                 progress=lambda d, t: job.progress(0, "mp3 다시 만드는 중", d, t, ""),
                 where=where,
+                new_mp3=new_mp3,
+                bucket=c.bucket if new_mp3 is not None else None,
             )
+            if new_mp3 is not None:
+                swap["mp3"] = None
             c.changed(art=change.art is not None or change.album is not None)
             n = len(body.ids)
             job.message = f"{n}곡을 수정했어요" if n > 1 else "수정했어요"

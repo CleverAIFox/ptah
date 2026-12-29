@@ -114,6 +114,11 @@ def _start(
     shutil.rmtree(src)
     _back_up(lib, objects, bucket, where)
     args["ids"] = ids
+    if scenario == "replace":
+        (root / "in").mkdir()
+        new = root / "in" / "갑-가 (새 녹음).mp3"
+        new.write_bytes(fake_mp3(180, take=7))  # 다른 녹음, 같은 길이
+        new.with_name(f"._{new.name}").write_bytes(b"apple double")
     if scenario == "undo":
         args["cs"] = edits.edit(lib, objects, ids, Change(artist="새가수"), where=where)
         _back_up(lib, objects, bucket, where)
@@ -164,7 +169,7 @@ def _state(root: Path, lib: Library) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("scenario", ["add", "edit", "delete", "undo"])
+@pytest.mark.parametrize("scenario", ["add", "edit", "replace", "delete", "undo"])
 def test_killed_anywhere_ends_like_one_go(
     scenario: str, lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
 ) -> None:
@@ -176,6 +181,8 @@ def test_killed_anywhere_ends_like_one_go(
     assert want["records"] == [] and want["work"] == []  # 한 번에 끝내도 흔적이 없다
     if scenario == "add":
         assert want["originals"] == ["없음"]  # 찌꺼기, 빈 폴더, 폴더의 짝까지 지웠다
+    if scenario == "replace":
+        assert want["originals"] == []  # 고른 mp3와 그 짝을 지웠다
     assert want["backup_leftovers"] == [] and want["violations"] == []
     assert points >= 2
     for k in range(1, points + 1):

@@ -11,6 +11,7 @@ import {
 	ListVideoIcon,
 	MinusIcon,
 	MoreHorizontalIcon,
+	MusicIcon,
 	PauseIcon,
 	PencilIcon,
 	PlayIcon,
@@ -27,6 +28,7 @@ import {
 	base64,
 	type Change,
 	type Detail,
+	type NewMp3,
 	type Playlist,
 	type Song,
 } from "@/api";
@@ -941,6 +943,45 @@ function useArt() {
 	return { art, choose };
 }
 
+/** 가수가 여럿("가, 나")이면 눈에 띄게. 쉼표 하나로 한 사람이 둘로 갈린다. */
+export function Artist({ name }: { name: string }) {
+	if (!name.includes(",")) return <span className="truncate">{name}</span>;
+	return (
+		<mark
+			title="가수가 여럿이에요(쉼표로 나뉨)"
+			className="truncate rounded bg-amber-200/70 px-1 text-inherit dark:bg-amber-400/30"
+		>
+			{name}
+		</mark>
+	);
+}
+
+/** 수정 창의 mp3 칸: 고르기 단추와 끌어다 놓기. 놓은 파일은 서버가 받는다. */
+function useNewMp3() {
+	const [mp3, setMp3] = useState<NewMp3 | null>(null);
+	useEffect(() => {
+		void api.dropToEdit(true).catch(() => undefined);
+		const look = () =>
+			setTimeout(() => {
+				api
+					.chosenMp3()
+					.then(setMp3)
+					.catch(() => undefined);
+			}, 300);
+		addEventListener("drop", look);
+		return () => {
+			removeEventListener("drop", look);
+			void api.dropToEdit(false).catch(() => undefined);
+		};
+	}, []);
+	const pick = async () => setMp3(await api.pickMp3());
+	const clear = async () => {
+		await api.clearMp3();
+		setMp3(null);
+	};
+	return { mp3, pick, clear };
+}
+
 /** 한 곡 수정. 바꾼 칸만 보낸다. */
 function EditOne({
 	song,
@@ -960,6 +1001,7 @@ function EditOne({
 		lyrics: "",
 	});
 	const { art, choose } = useArt();
+	const { mp3, pick, clear } = useNewMp3();
 	useEffect(() => {
 		api
 			.song(song.id)
@@ -984,6 +1026,7 @@ function EditOne({
 			c.length = v.length.trim();
 		if (v.lyrics !== d.lyrics) c.lyrics = v.lyrics;
 		if (art) c.art = art.data;
+		if (mp3) c.mp3 = true;
 		return c;
 	};
 	const set = (k: keyof typeof v) => (e: { target: { value: string } }) =>
@@ -1015,6 +1058,38 @@ function EditOne({
 						<span className="text-muted-foreground text-center text-xs">
 							{art ? art.name : "그림을 눌러 앨범아트 바꾸기"}
 						</span>
+						<section
+							aria-label="mp3 파일"
+							className="flex flex-col gap-1.5 rounded-2xl border border-dashed p-3 text-[13px]"
+						>
+							<span className="font-medium">mp3 파일</span>
+							{mp3 ? (
+								<span className="flex items-center gap-1.5">
+									<MusicIcon className="size-3.5 shrink-0" />
+									<span className="min-w-0 flex-1 truncate">{mp3.name}</span>
+									{mp3.seconds !== null && (
+										<span className="text-muted-foreground tabular-nums">
+											{clock(mp3.seconds)}
+										</span>
+									)}
+									<button
+										type="button"
+										aria-label="고른 mp3 취소"
+										onClick={() => void clear()}
+										className="hover:bg-muted rounded-full p-0.5"
+									>
+										<XIcon className="size-3.5" />
+									</button>
+								</span>
+							) : (
+								<span className="text-muted-foreground text-xs">
+									새 mp3를 여기 끌어다 놓거나
+								</span>
+							)}
+							<Button size="sm" variant="outline" onClick={() => void pick()}>
+								파일 고르기
+							</Button>
+						</section>
 					</div>
 					<div className="grid grid-cols-[1fr_1fr] gap-x-3 gap-y-4">
 						<Field>
@@ -1094,6 +1169,7 @@ function Many({
 	const diff = songs.flatMap((s) =>
 		FIELDS.filter(([k]) => v[k].trim() && v[k].trim() !== s[k]).map(([k]) => ({
 			s,
+			k,
 			from: s[k],
 			to: v[k].trim(),
 		})),
@@ -1150,7 +1226,11 @@ function Many({
 											{d.from}
 										</span>
 										<ArrowRightIcon className="text-muted-foreground size-3.5 shrink-0" />
-										<span className="truncate">{d.to}</span>
+										{d.k === "artist" ? (
+											<Artist name={d.to} />
+										) : (
+											<span className="truncate">{d.to}</span>
+										)}
 									</span>
 								</li>
 							))}

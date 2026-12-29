@@ -29,9 +29,10 @@ from .server import HOST, PORT, create_app, open_real
 from .turn import state
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import webview
 
-    from .ingest import Basket
 
 TITLE = "Ptah"
 _DOING = {
@@ -260,7 +261,7 @@ def main(port: int = PORT) -> int:
     window_side.view = view
     view.events.closing += window_side.on_closing
     view.events.loaded += lambda: _say_ready(started)
-    view.events.loaded += lambda: _take_drops(view, app.state.basket)
+    view.events.loaded += lambda: _take_drops(view, app.state.dropped)
     # private_mode: 웹뷰가 캐시와 저장소를 디스크에 두지 않는다
     webview.start(private_mode=True)
     if not window_side.reason:
@@ -276,25 +277,25 @@ def main(port: int = PORT) -> int:
     os._exit(0)
 
 
-def _take_drops(view: webview.Window, basket: Basket) -> None:
-    """창에 놓은 파일의 전체 경로를 넣기 바구니에 넣는다. 화면은 계획을 다시 읽는다."""
+def _take_drops(view: webview.Window, dropped: Callable[[list[Path]], None]) -> None:
+    """창에 놓은 파일의 전체 경로를 서버에 넘긴다(넣기 바구니나 수정 창의 mp3 칸)."""
     from webview.dom import DOMEventHandler
 
-    def dropped(event: dict[str, object]) -> None:
+    def on_drop(event: dict[str, object]) -> None:
         files = event.get("dataTransfer", {})
         found = files.get("files", []) if isinstance(files, dict) else []
         paths = [
             Path(f["pywebviewFullPath"]) for f in found if "pywebviewFullPath" in f
         ]
         if paths:
-            basket.add_paths(paths)
+            dropped(paths)
 
     def nothing(_event: dict[str, object]) -> None:
         return None
 
     document = view.dom.document
     document.on("dragover", DOMEventHandler(nothing, prevent_default=True))
-    document.on("drop", DOMEventHandler(dropped, prevent_default=True))
+    document.on("drop", DOMEventHandler(on_drop, prevent_default=True))
 
 
 def _say_ready(started: float) -> None:

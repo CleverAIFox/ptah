@@ -12,8 +12,10 @@ FRAME = (
 )  # MPEG1 Layer3 320k 44.1kHz 한 프레임(1044바이트)
 
 
-def mp3(seconds: float) -> bytes:
-    return FRAME * round(seconds * 40_000 / len(FRAME))  # 320k는 1초에 4만 바이트
+def mp3(seconds: float, take: int = 0) -> bytes:
+    """가짜 mp3. `take`가 다르면 소리 데이터가 다르다(다른 녹음)."""
+    frame = FRAME[:4] + bytes([take % 256]) * (len(FRAME) - 4)
+    return frame * round(seconds * 40_000 / len(FRAME))  # 320k는 1초에 4만 바이트
 
 
 def spelling(*pairs: tuple[str, str]) -> Ask:

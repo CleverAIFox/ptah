@@ -7,6 +7,8 @@
 바깥 쓰기·지우기: Object Storage에 올리기·지우기, 허깅페이스 백업에 올리기·지우기,
 DB 커밋(add, edit, delete, undo), 원본 파일 지우기.
 
+mp3 바꾸기(replace)는 저장 뒤 백업, 대조, 고른 파일 지우기까지 한 번에 한다.
+
 인자는 JSON 하나다: root, scenario, phase(do|recover), crash_at(없으면 끝까지), ids, cs.
 끝까지 가면 지난 지점 수를 root/points.txt에 적는다.
 """
@@ -135,6 +137,17 @@ if args["phase"] == "do":
     elif scenario == "edit":
         edits.edit(lib, objects, args["ids"], Change(artist="새가수"), where=where)
         back_up()
+    elif scenario == "replace":  # 한 곡의 mp3를 바꾸고 가수도 바꾼다
+        new = root / "in" / "갑-가 (새 녹음).mp3"
+        edits.edit(
+            lib,
+            objects,
+            args["ids"][:1],
+            Change(artist="새가수"),
+            where=where,
+            new_mp3=new,
+            bucket=bucket,
+        )
     elif scenario == "delete":
         edits.delete(lib, args["ids"], where)
         back_up()
@@ -145,7 +158,7 @@ if args["phase"] == "do":
         raise SystemExit(f"모르는 일: {scenario}")
 else:  # 다시 켰다
     jobs.sweep(where.jobs_dir, where.work_dir)
-    waiting = edits.recover(lib, objects, where)
+    waiting = edits.recover(lib, objects, where, bucket)
     for id in batch.pending(where.jobs_dir):
         batch.resume(id, tools)  # 사용자가 "계속"을 누른다
     if waiting:
