@@ -118,6 +118,33 @@ def test_keep_30_and_only_unreferenced_files_go(tmp_path: Path) -> None:
     del old
 
 
+class LateList(backup.DirBucket):
+    """올린 manifest가 목록에 한 박자 늦게 보이는 버킷(허깅페이스에서 본 일)."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.hidden: set[str] = set()
+
+    def put(self, items: list[tuple[bytes, str]]) -> None:
+        super().put(items)
+        self.hidden |= {p for _, p in items if p.startswith("manifests/")}
+
+    def list(self, prefix: str) -> dict[str, int]:
+        got = super().list(prefix)
+        return {p: n for p, n in got.items() if p not in self.hidden}
+
+
+def test_fresh_backup_survives_a_late_listing(tmp_path: Path) -> None:
+    b = LateList(tmp_path)
+    make(b, "20261228T010000Z")
+    b.hidden.clear()  # 앞의 것은 이제 보인다
+    name = make(b, "20261228T010001Z", keep=1)
+    b.hidden.clear()
+    assert backup.check(b) == []  # 방금 올린 백업이 온전하다
+    assert backup.read(b, name).tables["track"][0]["track_id"] == 1
+    assert sorted(b.list("manifests/")) == [name]  # keep=1: 앞의 것만 지웠다
+
+
 def test_read_back(tmp_path: Path) -> None:
     b = backup.DirBucket(tmp_path)
     make(b)
