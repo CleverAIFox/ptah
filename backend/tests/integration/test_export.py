@@ -143,8 +143,8 @@ def test_export_command(done, out, capsys):
     said = capsys.readouterr().out
     assert "이미 있는 파일 1개는 건너뛰어요. 바꾸려면 --overwrite" in said
     assert "받음 1, 건너뜀 1, 실패 0" in said
-    assert cli.main(["export", str(out), "1", "--overwrite"]) == 0
+    assert cli.main(["export", str(out), "Tokki - 말랑", "--overwrite"]) == 0
     assert "받음 1, 건너뜀 0, 실패 0" in capsys.readouterr().out
     assert cloud.sha256_file(out / "Tokki-말랑.mp3") == export.finished(done)[0].key
-    assert cli.main(["export", str(out), "3"]) == 1
+    assert cli.main(["export", str(out), "없는 가수 - 없는 곡"]) == 1
     assert "내보낼 완성 mp3가 없어요" in capsys.readouterr().out

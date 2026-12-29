@@ -304,43 +304,19 @@ class Library:
             )
 
     # ── 넣기
-    def start_batch(self) -> int:
-        """새 묶음 번호."""
-        with self._tx() as cur:
-            out = cur.var(int)
-            cur.execute(
-                "INSERT INTO batch (finished_at) VALUES (NULL)"
-                " RETURNING batch_id INTO :o",
-                o=out,
-            )
-            return int(out.getvalue()[0])
-
-    def finish_batch(self, batch_id: int) -> None:
-        """묶음을 끝냈다고 적는다."""
-        with self._tx() as cur:
-            cur.execute(
-                "UPDATE batch SET finished_at = SYS_EXTRACT_UTC(SYSTIMESTAMP)"
-                " WHERE batch_id = :b",
-                b=batch_id,
-            )
-
-    def add(self, batch_id: int, songs: Sequence[NewSong]) -> list[int]:
+    def add(self, songs: Sequence[NewSong]) -> list[int]:
         """한 묶음의 곡을 한 트랜잭션으로 넣고 번호를 돌려준다.
 
         Raises:
             Refused: 한 곡이라도 규칙에 맞지 않는다. 아무것도 넣지 않았다.
         """
         with self._tx() as cur:
-            cur.execute("LOCK TABLE track IN EXCLUSIVE MODE")  # 번호를 차례로 받는다
             ids: list[int] = []
             for s in songs:
                 album_id = _album(cur, s.album, s.art, s.art_mime)
-                cur.execute("SELECT n FROM free_track_id")
-                track_id = int(cur.fetchone()[0])
+                out = cur.var(int)
                 values = {
-                    "id": track_id,
                     "album": album_id,
-                    "batch": batch_id,
                     "title": s.title,
                     "artist": s.artist,
                     "tkey": name_key(s.title),
@@ -361,14 +337,16 @@ class Library:
                     v_raw=oracledb.DB_TYPE_CLOB, v_lyrics=oracledb.DB_TYPE_CLOB
                 )
                 cur.execute(
-                    """INSERT INTO track (track_id, album_id, batch_id, title, artist,
+                    """INSERT INTO track (album_id, title, artist,
                       title_key, artist_key, duration_ms, source, lyrics_raw, lyrics,
                       lyrics_made, mp3_key, mp3_bytes, mp3_ms, mp3_tags, sound_sha256)
-                    VALUES (:v_id, :v_album, :v_batch, :v_title, :v_artist, :v_tkey,
+                    VALUES (:v_album, :v_title, :v_artist, :v_tkey,
                       :v_akey, :v_ms, :v_source, :v_raw, :v_lyrics, :v_made, :v_mp3,
-                      :v_size, :v_mp3_ms, :v_tags, :v_sound)""",
-                    {f"v_{k}": v for k, v in values.items()},
+                      :v_size, :v_mp3_ms, :v_tags, :v_sound)
+                    RETURNING track_id INTO :v_out""",
+                    {f"v_{k}": v for k, v in values.items()} | {"v_out": out},
                 )
+                track_id = int(out.getvalue()[0])
                 _add_edits(cur, track_id, s.edits)
                 ids.append(track_id)
             return ids
@@ -448,10 +426,17 @@ class Library:
                 )
                 if cur.rowcount != 1:
                     raise Refused("없는 곡이에요")
-                if edits and track_id in edits:
+                if change.lyrics is not None and track_id in _lyrics_changed(
+                    cur, change_set
+                ):
+                    # 옛 교정 기록은 지우지 않고 이 수정에 딸린다(되돌리면 되살린다)
                     cur.execute(
-                        "DELETE FROM lyrics_edit WHERE track_id = :t", t=track_id
+                        "UPDATE lyrics_edit SET change_set_id = :c"
+                        " WHERE track_id = :t AND change_set_id IS NULL",
+                        c=change_set,
+                        t=track_id,
                     )
+                if edits and track_id in edits:
                     _add_edits(cur, track_id, edits[track_id])
             return change_set
 
@@ -515,7 +500,19 @@ class Library:
                         c=change_set_id,
                     )
                 else:
+                    # 가사가 바뀐 곡: 이 수정의 교정 기록을 지우고 옛 기록을 되살린다
+                    if changed := sorted(_lyrics_changed(cur, change_set_id)):
+                        cur.executemany(
+                            "DELETE FROM lyrics_edit WHERE track_id = :1"
+                            " AND change_set_id IS NULL",
+                            [[t] for t in changed],
+                        )
                     _restore(cur, change_set_id)
+                    cur.execute(
+                        "UPDATE lyrics_edit SET change_set_id = NULL"
+                        " WHERE change_set_id = :c",
+                        c=change_set_id,
+                    )
             except oracledb.IntegrityError as e:
                 if "TRACK_FILE_IDENTITY" in str(e).upper():
                     raise Refused(_blocked(cur, change_set_id), str(e)) from e
@@ -612,7 +609,7 @@ class Library:
         """한 곡의 가사 교정."""
         return self._rows(
             """SELECT line_no, before, after, applied, verdict FROM lyrics_edit
-            WHERE track_id = :t ORDER BY line_no, before""",
+            WHERE track_id = :t AND change_set_id IS NULL ORDER BY line_no, before""",
             {"t": track_id},
         )
 
@@ -623,6 +620,7 @@ class Library:
               t.artist || ' · ' || t.title AS place
             FROM lyrics_edit e JOIN track t ON t.track_id = e.track_id
             WHERE e.applied = 1 AND e.verdict = '모름' AND t.deleted_at IS NULL
+              AND e.change_set_id IS NULL
             ORDER BY e.track_id, e.line_no"""
         )
 
@@ -633,7 +631,8 @@ class Library:
         with self._tx() as cur:
             cur.execute(
                 """UPDATE lyrics_edit SET verdict = :v WHERE track_id = :t
-                AND line_no = :n AND before = :b AND after = :a AND applied = 1""",
+                AND line_no = :n AND before = :b AND after = :a AND applied = 1
+                AND change_set_id IS NULL""",
                 v=verdict,
                 t=track_id,
                 n=line_no,
@@ -740,7 +739,6 @@ class Library:
         tables = {
             "album": "SELECT album_id, title, art_mime, art_sha256 FROM album"
             " ORDER BY album_id",
-            "batch": "SELECT * FROM batch ORDER BY batch_id",
             "track": "SELECT * FROM track ORDER BY track_id",
             "playlist": "SELECT * FROM playlist ORDER BY playlist_id",
             "playlist_track": "SELECT * FROM playlist_track"
@@ -801,20 +799,18 @@ def _album(cur: oracledb.Cursor, title: str, art: bytes, mime: str) -> int:
     row = cur.fetchone()
     if row:
         return int(row[0])
-    cur.execute("LOCK TABLE album IN EXCLUSIVE MODE")
-    cur.execute("SELECT n FROM free_album_id")
-    album_id = int(cur.fetchone()[0])
+    out = cur.var(int)
     cur.setinputsizes(art=oracledb.DB_TYPE_BLOB)
     cur.execute(
-        """INSERT INTO album (album_id, title, art, art_mime, art_sha256)
-        VALUES (:id, :title, :art, :mime, :sha)""",
-        id=album_id,
+        """INSERT INTO album (title, art, art_mime, art_sha256)
+        VALUES (:title, :art, :mime, :sha) RETURNING album_id INTO :o""",
         title=title,
         art=art,
         mime=mime,
         sha=sha,
+        o=out,
     )
-    return album_id
+    return int(out.getvalue()[0])
 
 
 def _add_edits(cur: oracledb.Cursor, track_id: int, edits: Sequence[EditRow]) -> None:
@@ -879,6 +875,16 @@ def _restore(cur: oracledb.Cursor, change_set_id: int) -> None:
                 "v_track_id": row["track_id"],
             },
         )
+
+
+def _lyrics_changed(cur: oracledb.Cursor, change_set_id: int) -> set[int]:
+    """그 수정 전 가사(`track_change`)와 지금 가사가 다른 곡."""
+    cur.execute(
+        """SELECT x.track_id, x.lyrics, t.lyrics FROM track_change x
+        JOIN track t ON t.track_id = x.track_id WHERE x.change_set_id = :c""",
+        c=change_set_id,
+    )
+    return {int(t) for t, old, now in cur.fetchall() if (old or "") != (now or "")}
 
 
 def _blocked(cur: oracledb.Cursor, change_set_id: int) -> str:

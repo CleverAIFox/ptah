@@ -44,7 +44,7 @@ def made(objects: DirObjects, tmp_path: Path, title: str, artist: str) -> NewSon
 def setup(lib: Library, tmp_path: Path) -> tuple[Library, DirObjects, list[int]]:
     objects = DirObjects(tmp_path / "objects")
     songs = [made(objects, tmp_path, t, "갑") for t in ("가", "나")]
-    return lib, objects, lib.add(lib.start_batch(), songs)
+    return lib, objects, lib.add(songs)
 
 
 def test_edit_rebuilds_and_undo_cleans(setup, tmp_path: Path) -> None:  # noqa: ANN001
@@ -128,6 +128,6 @@ def test_preview_shows_only_changes(setup) -> None:  # noqa: ANN001
 def test_delete_and_undo_blocked_reason(setup, tmp_path: Path) -> None:  # noqa: ANN001
     lib, objects, (a, _b) = setup
     gone = edits.delete(lib, [a])
-    lib.add(lib.start_batch(), [made(objects, tmp_path, "가", "갑")])
+    lib.add([made(objects, tmp_path, "가", "갑")])
     with pytest.raises(edits.EditProblem, match="같은 이름의 곡이 이미 있어"):
         edits.undo(lib, objects, gone)

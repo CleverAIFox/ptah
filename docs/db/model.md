@@ -1,6 +1,6 @@
 # Ptah 데이터 모델
 
-원본은 오라클 하나다(ADR-0013). 곡 정보, 가사, 앨범아트, 플레이리스트는 Autonomous AI Database에, 완성 mp3는 Object Storage에 있다. 이 문서가 표의 원본이다. 표를 바꾸려면 먼저 이 문서를 고치고 사용자 승인을 받은 뒤 마이그레이션(`db/migrations/`)을 쓴다. 순서는 개념 → 논리 → 물리 → 사용자 승인 → 마이그레이션 → 코드다.
+원본은 오라클 하나다(ADR-0013, ADR-0014). 곡 정보, 가사, 앨범아트, 플레이리스트는 Autonomous AI Database에, 완성 mp3는 Object Storage에 있다. 이 문서가 표의 원본이다. 표를 바꾸려면 먼저 이 문서를 고치고 사용자 승인을 받은 뒤 마이그레이션(`db/migrations/`)을 쓴다. 순서는 개념 → 논리 → 물리 → 사용자 승인 → 마이그레이션 → 코드다.
 
 양식은 aind 데이터 모델링 가이드(CleverAIFox/aind#173, 만드는 중)를 기다리지 않고 그 이슈의 양식대로 먼저 썼다.
 
@@ -10,21 +10,21 @@
 
 - 앨범 하나에 곡이 여럿 있다. 곡 하나는 앨범 하나에 든다. 앨범아트는 앨범의 것이다.
 - 플레이리스트와 곡은 다대다다. 한 플레이리스트 안에서 곡마다 순서가 있다.
-- 배치 하나로 곡이 여럿 들어온다. 곡 하나는 배치 하나로 들어왔다.
 - 수정 한 번(변경 묶음)에 곡이 여럿 바뀔 수 있다. 되돌리려고 곡마다 바뀌기 전 값을 남긴다.
-- 곡 하나에 가사를 고친 곳이 여럿 있다.
+- 곡 하나에 가사를 고친 곳이 여럿 있다. 수정이 가사를 바꾸면 옛 교정 기록은 그 수정(변경 묶음)에 딸려 남는다.
+- 곡을 추가한 묶음(배치)은 DB에 남기지 않는다. 추가한 때는 곡의 `created_at`이다.
 - 고치지 말 말은 어느 곡에도 딸리지 않는다.
 
 ```mermaid
 erDiagram
   ALBUM ||--o{ TRACK : "담는다"
-  BATCH ||--o{ TRACK : "들여왔다"
   PLAYLIST ||--o{ PLAYLIST_TRACK : "순서대로 담는다"
   TRACK ||--o{ PLAYLIST_TRACK : "담긴다"
   TRACK ||--o{ LYRICS_EDIT : "고친 곳"
   CHANGE_SET ||--|{ TRACK_CHANGE : "바뀐 곡"
   TRACK ||--o{ TRACK_CHANGE : "바뀌기 전 값"
   ALBUM ||--o{ TRACK_CHANGE : "바뀌기 전 앨범"
+  CHANGE_SET ||--o{ LYRICS_EDIT : "밀어낸 옛 교정"
   LYRICS_KEEP
 ```
 
@@ -37,11 +37,10 @@ erDiagram
 | 표 | 한 행은 | 구별 | 키에 딸린 값 | 같은 값이 다른 곳에 있으면 |
 | --- | --- | --- | --- | --- |
 | `album` | 앨범 하나(이름과 그림의 짝) | `album_id`. 자연 키는 (`title`, `art_sha256`) | 이름, 그림, 그림 형식, 그림 지문 | 그림은 mp3의 APIC와 백업에도 있다. 원본은 여기 |
-| `batch` | 곡을 추가한 한 묶음 | `batch_id` | 시작, 끝 | 작업 폴더(`~/Library/Caches/Ptah/work/<배치>/`)는 끝나면 지운다 |
 | `track` | 곡 하나 | `track_id`. 자연 키는 지우지 않은 곡의 (가수, 곡명), 대소문자 무시 | 표기 넷, 출처, 가사, 도장, 완성 mp3의 위치와 지문 | mp3의 태그는 이 표로 만든 결과물이다. 원본은 여기 |
 | `playlist` | 플레이리스트 하나 | `playlist_id`. 자연 키는 `name` | 이름 | 없음 |
 | `playlist_track` | 어느 플레이리스트의 어느 곡이 몇 번째인지 | (`playlist_id`, `track_id`) | `position` | 없음 |
-| `lyrics_edit` | 가사를 고친 곳 하나 | `edit_id` | 줄 번호, 바꾸기 전과 뒤, 적용 여부, 판정 | 없음 |
+| `lyrics_edit` | 가사를 고친 곳 하나 | `edit_id` | 줄 번호, 바꾸기 전과 뒤, 적용 여부, 판정, 밀어낸 수정 | 없음. `change_set_id`가 널이면 지금 가사의 기록, 값이 있으면 그 수정이 밀어낸 옛 기록이다 |
 | `lyrics_keep` | 고치지 말 말 하나 | `word` | 없음 | 없음 |
 | `change_set` | 한 번의 수정이나 삭제 | `change_set_id` | 종류, 때, 되돌린 때 | 없음 |
 | `track_change` | 그 수정에서 한 곡의 바뀌기 전 값 | (`change_set_id`, `track_id`) | 바뀌기 전 표기, 앨범, 가사, 도장, mp3 | 지금 값은 `track`. 이것은 되돌리기용 옛 값이다 |
@@ -51,6 +50,8 @@ erDiagram
 - 앨범아트나 앨범명을 바꾸면 앨범 행을 고치지 않는다. 맞는 앨범 행을 찾거나 새로 만들고 곡의 `album_id`를 바꾼다. 그래야 `track_change`의 옛 `album_id`로 되돌릴 수 있다.
 - 가리키는 곡도 `track_change`도 없는 앨범은 지운다. `track_change`가 7일 남으므로 실제로는 7일 뒤다.
 - 삭제는 `deleted_at`을 적는다. 7일 뒤 행과 mp3를 함께 완전히 지운다. 그때까지 플레이리스트의 행은 두지만 화면에는 보이지 않는다.
+- 곡·앨범 번호(`track_id`, `album_id`)는 자동 번호다. 지운 번호를 다시 쓰지 않고, 사용자에게 보이지 않는다(화면, 알림, 오류 글, 내려받는 파일 이름, 명령줄 출력). 서버와 화면 사이의 내부 값으로만 쓴다.
+- 가사를 바꾸는 수정은 옛 `lyrics_edit` 행을 지우지 않고 그 행에 수정의 `change_set_id`를 적는다. 되돌리면 지금 기록을 지우고 옛 행의 번호를 비운다. 지금 기록을 읽는 조회는 `change_set_id`가 널인 것만 본다.
 - 되돌리기는 7일 안의 `change_set`에만 된다. 7일이 지난 `change_set`과 `track_change`는 지운다. 어느 곡도, 어느 `track_change`도 가리키지 않는 mp3 객체는 지운다.
 
 ### 원본과 파생물
@@ -73,17 +74,13 @@ erDiagram
 
 | 표 | 컬럼 | 타입 | 널 | 제약 |
 | --- | --- | --- | --- | --- |
-| `album` | `album_id` | `NUMBER(10)` | 아님 | PK. 빈 번호부터 |
+| `album` | `album_id` | `NUMBER(10)` | 아님 | PK. 자동 번호 |
 | | `title` | `VARCHAR2(1000 CHAR)` | 아님 | 이름 규칙 |
 | | `art` | `BLOB` | 아님 | 길이 > 0 |
 | | `art_mime` | `VARCHAR2(20)` | 아님 | `image/jpeg`, `image/png` |
 | | `art_sha256` | `CHAR(64)` | 아님 | 소문자 16진수 64자. (`title`, `art_sha256`) 유일 |
-| `batch` | `batch_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |
-| | `started_at` | `TIMESTAMP(6)` | 아님 | UTC |
-| | `finished_at` | `TIMESTAMP(6)` | 널 | 7단계까지 끝난 때. `>= started_at` |
-| `track` | `track_id` | `NUMBER(10)` | 아님 | PK. 빈 번호부터 |
+| `track` | `track_id` | `NUMBER(10)` | 아님 | PK. 자동 번호 |
 | | `album_id` | `NUMBER(10)` | 아님 | FK `album`, 인덱스 |
-| | `batch_id` | `NUMBER(10)` | 아님 | FK `batch`, 인덱스 |
 | | `title`, `artist` | `VARCHAR2(1000 CHAR)` | 아님 | 이름 규칙 |
 | | `title_key`, `artist_key` | `VARCHAR2(1000 CHAR)` | 아님 | `= LOWER(값)`, 비지 않음 |
 | | `duration_ms` | `NUMBER(10)` | 아님 | 30,000~1,800,000 |
@@ -104,9 +101,15 @@ erDiagram
 | | `created_at` | `TIMESTAMP(6)` | 아님 | UTC |
 | `playlist_track` | `playlist_id`, `track_id` | `NUMBER(10)` | 아님 | PK(둘), 둘 다 FK(곡 쪽 인덱스) |
 | | `position` | `NUMBER(10)` | 아님 | >= 1. (`playlist_id`, `position`) 유일, 커밋 때 검사(DEFERRABLE) |
-| `lyrics_edit` | 지금과 같음 | | | `track_id` FK(ON DELETE CASCADE), 인덱스 |
+| `lyrics_edit` | `edit_id` | `NUMBER(10)` | 아님 | PK. 자동 번호 |
+| | `track_id` | `NUMBER(10)` | 아님 | FK `track`(ON DELETE CASCADE), 인덱스 |
+| | `line_no` | `NUMBER(10)` | 아님 | >= 1 |
+| | `before`, `after` | `VARCHAR2(4000)` | 아님 | 바꾸기 전과 뒤 |
+| | `applied` | `NUMBER(1)` | 아님 | 0, 1 |
+| | `verdict` | `VARCHAR2(10)` | 널 | `맞음`, `틀림`, `모름`, `규칙` |
+| | `change_set_id` | `NUMBER(10)` | 널 | FK `change_set`(ON DELETE CASCADE), 인덱스. 널이면 지금 기록 |
 | `lyrics_keep` | `word` | `VARCHAR2(200 CHAR)` | 아님 | PK, 이름 규칙 |
-| `change_set` | `change_set_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 |
+| `change_set` | `change_set_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 `change_set_seq`. 앱이 커밋 전에 받아 진행 기록에 적는다 |
 | | `kind` | `VARCHAR2(10)` | 아님 | `수정`, `삭제` |
 | | `changed_at`, `undone_at` | `TIMESTAMP(6)` | 앞은 아님 | `undone_at >= changed_at` |
 | `track_change` | `change_set_id`, `track_id` | `NUMBER(10)` | 아님 | PK(둘), 둘 다 FK(ON DELETE CASCADE), 곡 쪽 인덱스 |
@@ -121,7 +124,7 @@ erDiagram
 - **CLOB과 CHECK.** `INSTR`, `REGEXP_LIKE`, `LENGTH`는 CLOB에도 CHECK에서 된다. `DBMS_LOB` 함수는 CHECK에 못 쓴다(ORA-00904). 확인함.
 - **대소문자 무시.** 열쇠는 앱이 파이썬 `str.lower`로 만든다. DB는 열쇠에 대문자가 없는지(`= LOWER(값)`)만 본다. 확인함: 파이썬이 만든 소문자를 오라클 `LOWER`가 다시 바꾸는 글자는 없다(맞는 열쇠를 막지 않는다). 다만 파이썬은 바꾸고 오라클은 그대로 두는 글자가 1,102개 있어, DB가 이름에서 열쇠를 다시 만들 수는 없다. 그래서 열쇠는 앱의 몫으로 적고 시험한다.
 - **유일은 지우지 않은 곡에만.** 함수 기반 유일 인덱스 `(CASE WHEN deleted_at IS NULL THEN artist_key END, CASE WHEN deleted_at IS NULL THEN title_key END)`. 모두 널인 행은 인덱스에 들어가지 않는다. 확인함.
-- **빈 번호부터.** D1의 행 트리거(같은 표를 읽음)를 옮기면 여러 행을 넣을 때 ORA-04091(mutating table)이 난다. 확인함. 그래서 compound 트리거의 문 단위 끝(AFTER STATEMENT)에서 넣은 번호마다 "그보다 작은 번호가 모두 있다"를 본다. 배열 DML은 원소마다 문 단위 부분을 다시 돌 수 있어, 앞에서 번호를 미리 셈하는 방식은 CLOB 값과 함께 깨졌다(확인함). 동시에 같은 번호를 넣으면 하나는 기본 키(ORA-00001)로 막히고, 앱이 다시 받는다. 확인함. 번호는 나중에 바꾸지 않는다(트리거).
+- **자동 번호.** 곡과 앨범은 `GENERATED BY DEFAULT AS IDENTITY`다. 옮기거나 되살릴 때는 번호를 그대로 넣고, 끝나면 `START WITH LIMIT VALUE`로 다음 번호가 겹치지 않게 한다. 번호는 나중에 바꾸지 않는다(트리거). 빈틈없는 번호 규칙(트리거, 뷰, 표 잠금)은 ADR-0014에서 없앴다.
 - **순서 바꾸기.** (`playlist_id`, `position`)의 유일은 `DEFERRABLE INITIALLY DEFERRED`라 맞바꿀 때 중간에 겹쳐도 되고, 커밋 때 겹치면 막는다. 확인함.
 - **예약어.** `RAW`는 예약어라 컬럼 이름으로 못 쓴다(ORA-03050). 확인함.
 - **글자 길이.** 컨테이너는 `MAX_STRING_SIZE = STANDARD`(VARCHAR2 4,000바이트)였다. `VARCHAR2(1000 CHAR)`는 AL32UTF8에서 4,000바이트 안이다. Autonomous DB의 값은 확인 필요(만든 뒤 읽는다). 가사는 4,000바이트를 넘을 수 있어 CLOB이다.

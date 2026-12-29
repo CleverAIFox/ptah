@@ -129,7 +129,6 @@ class State:
     inputs: list[Input] = field(default_factory=list)
     songs: list[Song] = field(default_factory=list)
     made: list[Made] = field(default_factory=list)
-    batch_id: int | None = None
     track_ids: list[int] = field(default_factory=list)
     uploaded: list[str] = field(default_factory=list)
     left: list[str] = field(default_factory=list)  # 7단계에서 지우지 못한 것
@@ -395,8 +394,6 @@ def save(folder: Path, state: State, tools: Tools) -> State:
                 or b"".join(head.body) != ((folder / m.file).read_bytes()[:10])
             ):
                 raise BatchProblem(4, f"{m.artist} - {m.title}: 올린 mp3가 달라요")
-        batch_id = tools.lib.start_batch()
-        state.batch_id = batch_id
         songs = [
             NewSong(
                 m.title,
@@ -414,8 +411,7 @@ def save(folder: Path, state: State, tools: Tools) -> State:
             )
             for m in state.made
         ]
-        state.track_ids = tools.lib.add(batch_id, songs)
-        tools.lib.finish_batch(batch_id)
+        state.track_ids = tools.lib.add(songs)
     except BatchProblem:
         _cancel(state, tools)
         _write_state(folder, state)

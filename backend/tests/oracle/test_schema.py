@@ -63,36 +63,26 @@ class Lib:
     def __init__(self, conn: oracledb.Connection) -> None:
         self.conn = conn
         self.cur = conn.cursor()
-        out = self.cur.var(int)
-        self.cur.execute(
-            "INSERT INTO batch (finished_at) VALUES (NULL) RETURNING batch_id INTO :o",
-            o=out,
-        )
-        self.batch = out.getvalue()[0]
 
     def album(
         self, title: str = "앨범", art: bytes = JPEG, mime: str = "image/jpeg"
     ) -> int:
-        self.cur.execute("SELECT n FROM free_album_id")
-        n = self.cur.fetchone()[0]
+        out = self.cur.var(int)
         self.cur.execute(
-            "INSERT INTO album (album_id, title, art, art_mime, art_sha256)"
-            " VALUES (:1, :2, :3, :4, :5)",
-            [n, title, art, mime, sha(art)],
+            "INSERT INTO album (title, art, art_mime, art_sha256)"
+            " VALUES (:1, :2, :3, :4) RETURNING album_id INTO :5",
+            [title, art, mime, sha(art), out],
         )
-        return n
+        return cast(int, out.getvalue()[0])
 
     def track(self, **over: object) -> int:
-        self.cur.execute("SELECT n FROM free_track_id")
-        free = self.cur.fetchone()[0]
-        n = cast(int, over.pop("track_id", None) or free)
+        n = over.pop("track_id", None)  # 없으면 자동 번호
         album = over.pop("album_id", None) or self._album()
         title = str(over.pop("title", "곡"))
         artist = str(over.pop("artist", "가수"))
         v: dict[str, object] = {
-            "track_id": n,
+            **({"track_id": n} if n is not None else {}),
             "album_id": album,
-            "batch_id": self.batch,
             "title": title,
             "artist": artist,
             "title_key": title.lower(),
@@ -110,8 +100,12 @@ class Lib:
         }
         cols = ", ".join(v)
         marks = ", ".join(f":{k}" for k in v)
-        self.cur.execute(f"INSERT INTO track ({cols}) VALUES ({marks})", v)
-        return n
+        out = self.cur.var(int)
+        self.cur.execute(
+            f"INSERT INTO track ({cols}) VALUES ({marks}) RETURNING track_id INTO :o",
+            {**v, "o": out},
+        )
+        return cast(int, out.getvalue()[0])
 
     def _album(self) -> int:
         self.cur.execute("SELECT album_id FROM album WHERE title = '앨범'")
@@ -370,18 +364,44 @@ def test_stamp_cleared_when_name_changes(lib: Lib) -> None:
 
 
 # ── 9. 번호
-def test_numbers_start_at_smallest_free(lib: Lib) -> None:
-    assert "track_number" in why(lambda: lib.track(track_id=2))
-    for _ in range(3):
-        lib.track(title=f"곡{lib.scalar('SELECT n FROM free_track_id')}")
-    lib.cur.execute("DELETE FROM track WHERE track_id = 2")
-    assert lib.scalar("SELECT n FROM free_track_id") == 2
-    assert "track_number" in why(lambda: lib.track(track_id=4, title="넷"))
-    lib.track(track_id=2, title="다시 둘")
-    lib.track(track_id=4, title="넷")
-    assert "track_number" in why(
-        lambda: lib.cur.execute("UPDATE track SET track_id = 9 WHERE track_id = 4")
+def test_numbers_are_automatic_and_never_reused(lib: Lib) -> None:
+    """곡 번호는 자동이고, 지운 번호를 다시 쓰지 않는다(ADR-0014)."""
+    ids = [lib.track(title=f"곡{i}") for i in range(3)]
+    lib.cur.execute("DELETE FROM track WHERE track_id = :1", [ids[-1]])
+    again = lib.track(title="다시")
+    assert again > ids[-1]
+    assert "track_number_fixed" in why(
+        lambda: lib.cur.execute(
+            "UPDATE track SET track_id = 999 WHERE track_id = :1", [again]
+        )
     )
+    assert "album_number_fixed" in why(
+        lambda: lib.cur.execute("UPDATE album SET album_id = album_id + 100")
+    )
+    for gone in ("free_track_id", "free_album_id", "batch"):
+        assert (
+            lib.scalar(
+                "SELECT COUNT(*) FROM user_objects WHERE object_name = UPPER(:n)",
+                n=gone,
+            )
+            == 0
+        )
+
+
+def test_moved_numbers_stay_and_next_number_does_not_clash(
+    lib: Lib, oracle_owner: oracledb.Connection
+) -> None:
+    """옮기거나 되살린 번호는 그대로 두고, 다음 자동 번호는 그 뒤부터다."""
+    from ptah.archive import follow_numbers
+
+    lib.track(track_id=50_000, title="옮긴 곡")
+    lib.cur.execute(
+        "INSERT INTO change_set (change_set_id, kind) VALUES (40000, '수정')"
+    )
+    lib.conn.commit()
+    follow_numbers(oracle_owner.cursor())  # 표 주인만 DDL을 한다
+    assert lib.track(title="새 곡") > 50_000
+    assert cast(int, lib.scalar("SELECT change_set_seq.NEXTVAL FROM dual")) > 40_000
 
 
 def test_many_rows_at_once(lib: Lib) -> None:
@@ -390,7 +410,6 @@ def test_many_rows_at_once(lib: Lib) -> None:
         [
             i,
             album,
-            lib.batch,
             f"곡{i}",
             "가수",
             f"곡{i}",
@@ -408,23 +427,21 @@ def test_many_rows_at_once(lib: Lib) -> None:
         for i in (1, 2, 3)
     ]
     sql = (
-        "INSERT INTO track (track_id, album_id, batch_id, title, artist, title_key,"
+        "INSERT INTO track (track_id, album_id, title, artist, title_key,"
         " artist_key, duration_ms, source, lyrics_raw, lyrics, mp3_key, mp3_bytes,"
         " mp3_ms, mp3_tags, sound_sha256)"
-        " VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14, :15,"
-        " :16)"
+        " VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14, :15)"
     )
-    lib.cur.executemany(sql, rows)  # 행 트리거가 같은 표를 읽으면 ORA-04091이 났다
+    lib.cur.executemany(sql, rows)
     assert lib.scalar("SELECT COUNT(*) FROM track") == 3
     lib.cur.execute(
-        "INSERT INTO track (track_id, album_id, batch_id, title, artist, title_key,"
+        "INSERT INTO track (track_id, album_id, title, artist, title_key,"
         " artist_key, duration_ms, source, mp3_key, mp3_bytes, mp3_ms, mp3_tags,"
         " sound_sha256)"
-        " SELECT 3 + LEVEL, :a, :b, '묶음' || LEVEL, '가수', '묶음' || LEVEL, '가수',"
+        " SELECT 3 + LEVEL, :a, '묶음' || LEVEL, '가수', '묶음' || LEVEL, '가수',"
         " 180000, '애플', :h, 1, 180000, :h, :h"
         " FROM dual CONNECT BY LEVEL <= 2",
         a=album,
-        b=lib.batch,
         h=HEX,
     )
     assert lib.scalar("SELECT MAX(track_id) FROM track") == 5
@@ -458,7 +475,7 @@ def test_two_connections_never_share_a_number(
     lib.cur.execute("SELECT track_id FROM track")
     ids = [r[0] for r in lib.cur.fetchall()]
     assert len(ids) == len(set(ids))
-    assert sorted(results) in (["ORA-00001", "ok"], ["ok", "ok"])
+    assert results == ["ok", "ok"]  # 자동 번호라 겹치지 않는다
 
 
 # ── 10. 플레이리스트

@@ -19,15 +19,14 @@ from ptah import db
 OWNER = "PTAH_OWNER_T"
 APP = "PTAH_APP_T"
 CLEAR = (
+    "lyrics_edit",
     "track_change",
     "change_set",
     "playlist_track",
     "playlist",
-    "lyrics_edit",
     "lyrics_keep",
     "track",
     "album",
-    "batch",
 )
 
 DSN = os.environ.get("PTAH_TEST_ORACLE_DSN")

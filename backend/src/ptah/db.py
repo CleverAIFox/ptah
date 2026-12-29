@@ -25,7 +25,6 @@ _SPLIT = re.compile(r"^/\s*$", re.M)
 # 앱이 읽고 쓰는 표. schema_migration은 읽기만 한다
 APP_TABLES = (
     "album",
-    "batch",
     "track",
     "playlist",
     "playlist_track",
@@ -34,7 +33,7 @@ APP_TABLES = (
     "change_set",
     "track_change",
 )
-APP_VIEWS = ("free_track_id", "free_album_id")
+APP_SEQUENCES = ("change_set_seq",)
 APP_FUNCTIONS = ("ptah_bytes",)
 
 
@@ -150,14 +149,15 @@ def migrate(
 
 
 def grant(owner: oracledb.Connection, app_user: str) -> None:
-    """앱 사용자에게 필요한 표의 읽기·쓰기, 뷰 읽기, 함수 실행만 준다."""
+    """앱 사용자에게 필요한 표의 읽기·쓰기, 시퀀스 사용, 함수 실행만 준다."""
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,29}", app_user):
         raise MigrationError("앱 사용자 이름이 규칙에 맞지 않아요")
     cur = owner.cursor()
     for table in APP_TABLES:
         cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {app_user}")
-    for view in (*APP_VIEWS, "schema_migration"):
-        cur.execute(f"GRANT SELECT ON {view} TO {app_user}")
+    cur.execute(f"GRANT SELECT ON schema_migration TO {app_user}")
+    for sequence in APP_SEQUENCES:
+        cur.execute(f"GRANT SELECT ON {sequence} TO {app_user}")
     for function in APP_FUNCTIONS:
         cur.execute(f"GRANT EXECUTE ON {function} TO {app_user}")
 
