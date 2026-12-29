@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import batch, edits, golden, mp3
+from . import batch, edits, golden, mp3, resample
 from .context import Context
 from .ingest import Basket, Entry, Problem, mp3_seconds, parse_length, view
 from .judge import JUDGE_VERSION, undo
@@ -609,9 +609,10 @@ def create_app(
             return None
         try:
             seconds, quality = mp3_seconds(path), mp3.quality(path)
+            rate = resample.NOTE if resample.needs(path) else None
         except Exception:  # noqa: BLE001 - 읽지 못하는 파일은 이름만
-            seconds, quality = None, None
-        return {"name": path.name, "seconds": seconds, "quality": quality}
+            seconds, quality, rate = None, None, None
+        return {"name": path.name, "seconds": seconds, "quality": quality, "rate": rate}
 
     @app.post("/api/edit/drop")
     def drop_to(body: DropTo) -> dict[str, object]:
