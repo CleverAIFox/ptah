@@ -145,6 +145,53 @@ def test_fresh_backup_survives_a_late_listing(tmp_path: Path) -> None:
     assert sorted(b.list("manifests/")) == [name]  # keep=1: 앞의 것만 지웠다
 
 
+def test_earlier_backups_of_this_app_survive_a_late_listing(tmp_path: Path) -> None:
+    b = LateList(tmp_path)  # 이 앱이 올린 manifest가 하나도 목록에 보이지 않는다
+    names = [make(b, f"20261228T0100{i:02d}Z", keep=2) for i in range(3)]
+    b.hidden.clear()
+    assert backup.check(b) == []
+    assert sorted(b.list("manifests/")) == names[1:]  # keep=2
+
+
+def test_backups_in_one_app_take_turns(tmp_path: Path) -> None:
+    import threading
+
+    b = backup.DirBucket(tmp_path)
+    order: list[str] = []
+    first_in = threading.Event()
+    go_on = threading.Event()
+
+    def slow(key: str) -> bytes:
+        order.append("가 시작")
+        first_in.set()
+        go_on.wait(5)
+        order.append("가 끝")
+        return FILES[key]
+
+    a = threading.Thread(
+        target=lambda: backup.write(
+            b, TABLES, {sha(MP3)}, slow, stamp="20261228T010000Z"
+        )
+    )
+    a.start()
+    first_in.wait(5)
+    c = threading.Thread(
+        target=lambda: (
+            order.append("나 부름"),
+            make(b, "20261228T010001Z"),
+            order.append("나 끝"),
+        )
+    )
+    c.start()
+    c.join(0.3)
+    assert c.is_alive()  # 가가 끝날 때까지 기다린다
+    go_on.set()
+    a.join(5)
+    c.join(5)
+    assert order == ["가 시작", "나 부름", "가 끝", "나 끝"]
+    assert backup.check(b) == []
+
+
 def test_read_back(tmp_path: Path) -> None:
     b = backup.DirBucket(tmp_path)
     make(b)
