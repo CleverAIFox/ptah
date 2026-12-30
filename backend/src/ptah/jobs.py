@@ -37,6 +37,23 @@ STATE = Path(
     or Path.home() / "Library" / "Application Support" / "Ptah"
 )
 JOBS = STATE / "jobs"
+PLUG_IN = "SSD를 연결하고 계속을 눌러 주세요"
+
+
+def unplugged(path: Path) -> bool:
+    """`path`가 빠진 외장 디스크(`/Volumes/<이름>`) 위에 있다.
+
+    파일이 없을 때, 지운 것인지 디스크가 빠진 것인지 가린다. 디스크가 빠졌으면 일을
+    끝내지 않고 기록을 둔다. 시험은 PTAH_VOLUMES로 자리를 바꾼다.
+    """
+    root = Path(os.environ.get("PTAH_VOLUMES", "/Volumes"))
+    try:
+        rest = Path(path).relative_to(root)
+    except ValueError:
+        return False
+    return bool(rest.parts) and not (root / rest.parts[0]).exists()
+
+
 WORK = Path(
     os.environ.get("PTAH_WORK") or Path.home() / "Library" / "Caches" / "Ptah" / "work"
 )

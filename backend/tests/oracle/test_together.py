@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fakes import JPEG, mp3, picked
 
-from ptah import batch, classify, edits, together
+from ptah import batch, classify, edits, jobs, together
 from ptah.library import Library
 
 from .test_batch import tools
@@ -183,3 +183,174 @@ def test_resume_finishes_a_swap_interrupted_before_it_began(seeded, tmp_path) ->
     record = together.resume(id, t)
     assert record.parts[0].state == together.DONE and calls["n"] == 1
     assert together.pending(t.jobs_dir) == [] and not d.exists()
+
+
+# ── 디스크가 빠진 채 켜기(됐는지는 파일이 아니라 DB로 정한다)
+@pytest.fixture
+def ssd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """`Volumes/SSD`와 빼 둘 자리. 빼기는 SSD 폴더를 옮기는 것이다."""
+    root = tmp_path / "Volumes"
+    (root / "SSD").mkdir(parents=True)
+    monkeypatch.setenv("PTAH_VOLUMES", str(root))
+    return root / "SSD", tmp_path / "빼 둔 SSD"
+
+
+def _swap_only(ssd: Path) -> Path:
+    d = ssd / "바꾸기"
+    d.mkdir()
+    (d / "갑-가.mp3").write_bytes(mp3(180, take=4))
+    return d
+
+
+def _new_only(ssd: Path) -> Path:
+    d = ssd / "새 곡"
+    d.mkdir()
+    lines = [
+        _song(d, "하나", "을", "새 앨범", "첫 줄"),
+        _song(d, "둘", "병", "새 앨범 둘", "둘째"),
+    ]
+    (d / "노래.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return d
+
+
+def _crash_once(monkeypatch: pytest.MonkeyPatch, owner: object, name: str) -> None:
+    """`owner.name`을 처음 부를 때 프로세스가 꺼진 것처럼 멈춘다."""
+    real = getattr(owner, name)
+    calls = {"n": 0}
+
+    def stop(*a: object, **k: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise KeyboardInterrupt
+        return real(*a, **k)
+
+    monkeypatch.setattr(owner, name, stop)
+
+
+def test_unplugged_before_the_swap_was_saved_waits(  # noqa: ANN001
+    seeded, tmp_path, ssd, monkeypatch
+) -> None:
+    lib, t, track = seeded
+    disk, away = ssd
+    before = lib.song(track)
+    assert before is not None
+    d = _swap_only(disk)
+    done = _sorted(lib, d, tmp_path)
+    _crash_once(monkeypatch, edits, "edit")  # 바꾸기를 시작하기 전에 꺼진다
+    with pytest.raises(KeyboardInterrupt):
+        _run(done, d, t)
+    disk.rename(away)  # 디스크가 빠진 채 켠다
+    (id,) = together.pending(t.jobs_dir)
+    record = together.resume(id, t)
+    assert record.parts[0].state == together.HELD
+    assert record.parts[0].message == jobs.PLUG_IN
+    assert together.summary(record)[0] == "mp3 0개를 바꿨어요, 1개는 기다려요"
+    assert together.pending(t.jobs_dir) == [id]  # 기록을 둔다
+    assert lib.song(track) == before
+    away.rename(disk)  # 다시 꽂고 켠다
+    record = together.resume(id, t)
+    assert record.parts[0].state == together.DONE
+    assert together.summary(record)[0] == "mp3 1개를 바꿨어요"
+    after = lib.song(track)
+    assert after is not None and after["sound_sha256"] != before["sound_sha256"]
+    assert together.pending(t.jobs_dir) == [] and not d.exists()
+
+
+def test_unplugged_after_the_swap_was_saved_deletes_on_return(  # noqa: ANN001
+    seeded, tmp_path, ssd, monkeypatch
+) -> None:
+    lib, t, track = seeded
+    disk, away = ssd
+    d = _swap_only(disk)
+    done = _sorted(lib, d, tmp_path)
+    _crash_once(monkeypatch, batch, "_remove")  # 저장, 백업, 대조 뒤 지우다 꺼진다
+    with pytest.raises(KeyboardInterrupt):
+        _run(done, d, t)
+    saved = lib.song(track)
+    disk.rename(away)
+    (id,) = together.pending(t.jobs_dir)
+    record = together.resume(id, t)
+    assert record.parts[0].state == together.HELD
+    assert record.parts[0].message == jobs.PLUG_IN
+    assert together.pending(t.jobs_dir) == [id]
+    away.rename(disk)
+    assert (d / "갑-가.mp3").exists()  # 꽂으니 원본이 남아 있다: 지워야 한다
+    record = together.resume(id, t)
+    assert record.parts[0].state == together.DONE
+    assert lib.song(track) == saved  # 다시 바꾸지 않았다
+    assert not d.exists() and together.pending(t.jobs_dir) == []
+
+
+def test_unplugged_new_songs_not_saved_are_not_called_added(  # noqa: ANN001
+    seeded, tmp_path, ssd, monkeypatch
+) -> None:
+    lib, t, _track = seeded
+    disk, away = ssd
+    d = _new_only(disk)
+    done = _sorted(lib, d, tmp_path)
+    _crash_once(monkeypatch, batch, "resume")  # 묶음을 시작하자마자 꺼진다
+    with pytest.raises(KeyboardInterrupt):
+        _run(done, d, t)
+    (batch_id,) = batch.pending(t.jobs_dir)
+    batch.abandon(batch_id, t)  # 묶음의 기록이 없어진다(저장한 곡은 없다)
+    disk.rename(away)
+    (id,) = together.pending(t.jobs_dir)
+    record = together.resume(id, t)
+    assert record.batch_state == together.HELD
+    assert record.batch_message == jobs.PLUG_IN
+    assert "추가했어요" not in together.summary(record)[0]
+    away.rename(disk)
+    record = together.resume(id, t)
+    assert record.batch_state == together.FAILED
+    assert record.batch_message == "새 곡을 추가하지 못했어요. 원본은 그대로예요"
+    assert sorted(r["title"] for r in lib.songs()) == ["가"]
+    assert (d / "하나.txt").exists()
+
+
+def test_unplugged_after_new_songs_were_saved_cleans_on_return(  # noqa: ANN001
+    seeded, tmp_path, ssd, monkeypatch
+) -> None:
+    lib, t, _track = seeded
+    disk, away = ssd
+    d = _new_only(disk)
+    done = _sorted(lib, d, tmp_path)
+    _crash_once(monkeypatch, batch, "_remove")  # 저장, 백업, 대조 뒤 지우다 꺼진다
+    with pytest.raises(KeyboardInterrupt):
+        _run(done, d, t)
+    disk.rename(away)
+    (batch_id,) = batch.pending(t.jobs_dir)
+    state = batch.resume(batch_id, t)  # 앱이 켤 때 묶음을 잇는다
+    assert any(jobs.PLUG_IN in x for x in state.left)
+    assert batch.pending(t.jobs_dir) == [batch_id]  # 기록을 둔다
+    (id,) = together.pending(t.jobs_dir)
+    record = together.resume(id, t)
+    assert record.batch_state == together.STARTED
+    away.rename(disk)
+    batch.resume(batch_id, t)
+    record = together.resume(id, t)
+    assert record.batch_state == together.DONE and record.songs == 2
+    assert together.summary(record)[0] == "새 곡 2곡을 추가했어요"
+    assert sorted(r["title"] for r in lib.songs()) == ["가", "둘", "하나"]
+    assert not d.exists() and together.pending(t.jobs_dir) == []
+
+
+def test_db_unreachable_on_resume_says_not_yet_known(  # noqa: ANN001
+    seeded, tmp_path, ssd, monkeypatch
+) -> None:
+    lib, t, _track = seeded
+    disk, _away = ssd
+    d = _swap_only(disk)
+    done = _sorted(lib, d, tmp_path)
+    _crash_once(monkeypatch, edits, "edit")
+    with pytest.raises(KeyboardInterrupt):
+        _run(done, d, t)
+
+    def offline(_id: int) -> None:
+        raise ConnectionError
+
+    monkeypatch.setattr(lib, "song", offline)
+    (id,) = together.pending(t.jobs_dir)
+    record = together.resume(id, t)
+    assert record.parts[0].state == together.HELD
+    assert record.parts[0].message == together.UNSURE
+    assert together.pending(t.jobs_dir) == [id]

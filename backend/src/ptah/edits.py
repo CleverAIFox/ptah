@@ -424,6 +424,8 @@ def _edit(
     cs = int(record["change_set_id"])
     if record["step"] == "저장" and lib.change_set(cs) is not None:
         return _saved(work, record)  # 커밋은 됐고 응답만 잃었다
+    if _held(record):  # 저장하지 않았고, 고른 mp3가 빠진 디스크에 있다: 기록을 둔다
+        raise EditProblem(jobs.PLUG_IN)
     rows = []
     for track_id in record["ids"]:
         row = lib.song(track_id)
@@ -519,6 +521,8 @@ def _replace_rest(
         work.save(record)
     if record["step"] == "지우기":
         path = Path(record["mp3"]["path"])
+        if not path.exists() and jobs.unplugged(path):
+            raise EditProblem(jobs.PLUG_IN)  # 기록을 두고, 꽂은 뒤 켜면 지운다
         if path.exists() and sha256_file(path) == record["mp3"]["sha256"]:
             batch._remove(path)
         pair = path.with_name(f"._{path.name}")
@@ -661,6 +665,18 @@ def recover(
         finally:
             work.release()
     return waiting
+
+
+def _held(record: dict[str, Any]) -> bool:
+    """저장하지 않은 mp3 바꾸기인데, 고른 파일이 빠진 디스크에 있어 지금은 할 수 없다.
+
+    이때 취소하면(기록을 지우면) 저장하지 않은 바꾸기가 사라진다. 기록을 두고 기다린다.
+    저장됐는지 모르는 경우(`저장`)는 DB에 먼저 물은 뒤에 부른다.
+    """
+    if "mp3" not in record:
+        return False
+    path = Path(record["mp3"]["path"])
+    return not path.exists() and jobs.unplugged(path)
 
 
 def finish_saved(before: float, where: Where | None = None) -> int:

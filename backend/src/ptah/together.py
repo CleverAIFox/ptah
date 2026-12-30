@@ -31,7 +31,11 @@ log = logging.getLogger("ptah.together")
 
 KIND = "함께"
 WAITING, STARTED, DONE, FAILED = "waiting", "started", "done", "failed"
+# 지금은 할 수 없다(디스크가 빠짐, DB에 묻지 못함 등). 기록을 두고 다음에 본다
+HELD = "held"
 KEPT = "이번에 넣지 않아 두었어요"
+UNSURE = "저장됐는지 아직 몰라요. 연결되면 다시 볼게요"
+GOING = "끝나지 않은 mp3 바꾸기를 다음에 켤 때 이어 해요"
 
 type Say = Callable[[int, int, str], None]  # 바꾸기 한 것, 전체, 글
 
@@ -48,6 +52,7 @@ class Part:
     sha256: str
     state: str = WAITING
     message: str = ""
+    before_key: str = ""  # 시작 전의 mp3_key. 바뀌었으면 저장된 것이다
 
 
 @dataclass
@@ -61,6 +66,9 @@ class Record:
     batch_problems: list[str] = field(default_factory=list)
     batch_inputs: list[list[Any]] = field(default_factory=list)  # [경로, sha256]
     batch_start: dict[str, Any] | None = None  # 묶음의 1단계(꺼져도 다시 만든다)
+    batch_songs: list[list[str]] = field(
+        default_factory=list
+    )  # [가수, 곡명]: DB에 묻는다
     songs: int = 0  # 추가한 곡 수
     parts: list[Part] = field(default_factory=list)
     folders: list[str] = field(default_factory=list)
@@ -133,6 +141,9 @@ def run(
                     for s in plan.songs
                     if s.mp3 and s.mp3.path
                 ]
+                record.batch_songs = [
+                    [s.entry.artist, s.entry.title] for s in plan.songs if s.entry
+                ]
             except batch.BatchProblem as e:  # 아무것도 저장하지 않았다
                 record.batch_state = FAILED
                 record.batch_message, record.batch_problems = str(e), e.problems
@@ -140,8 +151,14 @@ def run(
             part = Part(job, w.track_id, w.label, str(w.path), 0, "")
             try:
                 part.size, part.sha256 = w.path.stat().st_size, sha256_file(w.path)
+                row = tools.lib.song(w.track_id)
+                if row is None:
+                    raise LookupError
+                part.before_key = str(row["mp3_key"])
             except OSError:
                 part.state, part.message = FAILED, f"고른 mp3가 없어요: {w.path.name}"
+            except LookupError:
+                part.state, part.message = FAILED, "보관함에 그 곡이 없어요"
             record.parts.append(part)
         paths = [Path(p) for p, _ in record.batch_inputs]
         if plan is not None:
@@ -195,27 +212,11 @@ def resume(id: str, tools: batch.Tools, say: Say = lambda _d, _t, _x: None) -> R
         where = _where(tools)
         edits.recover(tools.lib, tools.objects, where, tools.bucket)
         for part in record.parts:
-            if part.state in (DONE, FAILED):
-                continue
-            if jobs.Work(part.job, tools.jobs_dir).record.exists():
-                continue  # 아직 잇지 못했다(연결 없음 등). 다음에 다시 한다
-            if _picked_gone(part):
-                part.state = DONE  # 바꾸기는 맨 끝에 고른 파일을 지운다
-                continue
-            part.state = WAITING  # 실패했거나 시작하기 전에 꺼졌다: 다시 한다
+            if part.state not in (DONE, FAILED):
+                _settle_part(part, tools)
         _store(work, record, tools)
-        if record.batch_state == STARTED and record.batch:
-            if not jobs.Work(record.batch, tools.jobs_dir).record.exists():
-                if any(_same(p, sha) for p, sha in record.batch_inputs):
-                    record.batch_state = FAILED
-                    record.batch_message = (
-                        "새 곡을 추가하지 못했어요. 원본은 그대로예요"
-                    )
-                else:
-                    record.batch_state = DONE  # 묶음은 끝에 원본을 지웠다
-                    record.songs = record.songs or len(record.batch_inputs)
-            else:
-                record.batch_state = STARTED  # batch.resume이 잇는다
+        if record.batch_state in (STARTED, HELD) and record.batch:
+            _settle_batch(record, tools)
         _save(work, record)
         return _go(work, record, tools, say, run_batch=False)
     finally:
@@ -234,8 +235,63 @@ def _same(path: str, sha: str) -> bool:
     return p.exists() and _sha(p) == sha
 
 
-def _picked_gone(part: Part) -> bool:
-    return not _same(part.path, part.sha256)
+def _settle_part(part: Part, tools: batch.Tools) -> None:
+    """다시 켰을 때 바꾸기 하나가 어디까지 됐는지 DB로 정한다. 파일로 정하지 않는다."""
+    path = Path(part.path)
+    if jobs.Work(part.job, tools.jobs_dir).record.exists():
+        # edits.recover가 잇지 못했다(연결 없음, 디스크가 빠짐 등). 다음에 다시 한다
+        part.state = HELD
+        part.message = jobs.PLUG_IN if jobs.unplugged(path) else GOING
+        return
+    try:
+        row = tools.lib.song(part.track_id)
+    except Exception as e:  # noqa: BLE001 - DB에 묻지 못했다: 기록을 둔다
+        log.info("mp3 바꾸기를 DB에 묻지 못함: %s", type(e).__name__)
+        part.state, part.message = HELD, UNSURE
+        return
+    if row is None:
+        part.state, part.message = FAILED, "보관함에 그 곡이 없어요"
+    elif part.before_key and str(row["mp3_key"]) != part.before_key:
+        part.state, part.message = DONE, ""  # 저장됐다(바꾸기는 끝에 기록을 지운다)
+    elif _same(part.path, part.sha256):
+        part.state, part.message = WAITING, ""  # 저장하지 않았다: 다시 한다
+    elif jobs.unplugged(path):
+        part.state, part.message = HELD, jobs.PLUG_IN
+    else:
+        part.state = FAILED
+        part.message = "고른 mp3가 없어지거나 바뀌어 바꾸지 않았어요"
+
+
+def _settle_batch(record: Record, tools: batch.Tools) -> None:
+    """묶음의 기록이 없을 때 끝났는지를 DB에 있는 곡으로 정한다."""
+    assert record.batch is not None
+    if jobs.Work(record.batch, tools.jobs_dir).record.exists():
+        record.batch_state = STARTED  # batch.resume이 잇는다
+        return
+    pairs = [(a, t) for a, t in record.batch_songs]
+    try:
+        have = tools.lib.exists(pairs)
+    except Exception as e:  # noqa: BLE001 - DB에 묻지 못했다: 기록을 둔다
+        log.info("새 곡 묶음을 DB에 묻지 못함: %s", type(e).__name__)
+        record.batch_state, record.batch_message = HELD, UNSURE
+        return
+    if pairs and len(have) == len(pairs):
+        record.batch_state, record.batch_message = DONE, ""
+        record.songs = len(pairs)
+    elif have:
+        record.batch_state = HELD
+        record.batch_message = (
+            f"새 곡 {len(pairs)}곡 가운데 {len(have)}곡만 보관함에 있어요."
+            " 확인해 주세요"
+        )
+    elif all(_same(p, sha) for p, sha in record.batch_inputs):
+        record.batch_state = FAILED
+        record.batch_message = "새 곡을 추가하지 못했어요. 원본은 그대로예요"
+    elif any(jobs.unplugged(Path(p)) for p, _ in record.batch_inputs):
+        record.batch_state, record.batch_message = HELD, jobs.PLUG_IN
+    else:
+        record.batch_state = FAILED
+        record.batch_message = "새 곡을 추가하지 못했어요. 고른 파일이 바뀌었어요"
 
 
 def _go(
@@ -246,7 +302,7 @@ def _go(
     run_batch: bool = True,
 ) -> Record:
     where = _where(tools)
-    todo = [p for p in record.parts if p.state in (WAITING, STARTED)]
+    todo = [p for p in record.parts if p.state == WAITING]
     for i, part in enumerate(todo, 1):
         say(i - 1, len(todo), part.label)
         part.state = STARTED
@@ -270,7 +326,7 @@ def _go(
             )
             # 기록이 남았으면 저장됐을 수 있다: 다시 켤 때 잇는다
             alive = jobs.Work(part.job, tools.jobs_dir).record.exists()
-            part.state = STARTED if alive else FAILED
+            part.state = HELD if alive else FAILED
         _save(work, record)
     if len(todo):
         say(len(todo), len(todo), "")
@@ -310,7 +366,11 @@ def summary(record: Record) -> tuple[str, list[dict[str, object]]]:
     words: list[str] = []
     if record.batch:
         ok = record.batch_state == DONE
-        text = f"새 곡 {record.songs}곡을 추가했어요" if ok else record.batch_message
+        text = (
+            f"새 곡 {record.songs}곡을 추가했어요"
+            if ok
+            else record.batch_message or "새 곡 추가를 이어 해요"
+        )
         parts.append(
             {
                 "name": "새 곡",
@@ -323,9 +383,12 @@ def summary(record: Record) -> tuple[str, list[dict[str, object]]]:
     if record.parts:
         done = [p for p in record.parts if p.state == DONE]
         bad = [p for p in record.parts if p.state != DONE]
+        held = [p for p in bad if p.state != FAILED]
         text = f"mp3 {len(done)}개를 바꿨어요"
-        if bad:
-            text += f", {len(bad)}개는 바꾸지 못했어요"
+        if len(bad) > len(held):
+            text += f", {len(bad) - len(held)}개는 바꾸지 못했어요"
+        if held:
+            text += f", {len(held)}개는 기다려요"
         parts.append(
             {
                 "name": "mp3 바꾸기",
