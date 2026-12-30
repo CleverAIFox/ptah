@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    runs-on: macos-15 # macos-26은 러너가 모자라 자주 시작하지 못한다(2026-12-30)
+    runs-on: macos-26 # macos-26은 러너가 모자라 자주 시작하지 못한다(2026-12-30)
     timeout-minutes: 40
     permissions:
       contents: write # 릴리스를 만든다
