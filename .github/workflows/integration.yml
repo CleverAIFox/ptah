@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
       # 인코더 이름표 시험이 지어낸 소리를 인코딩하고 앞뒤를 풀어 견준다(ADR-0014)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg lame
       - working-directory: backend
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
       # 다시 만들기 시험이 지어낸 소리를 인코딩한다(ADR-0014 인코더 표시)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg lame
       - working-directory: backend
