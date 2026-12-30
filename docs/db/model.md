@@ -14,6 +14,8 @@
 - 곡 하나에 가사를 고친 곳이 여럿 있다. 수정이 가사를 바꾸면 옛 교정 기록은 그 수정(변경 묶음)에 딸려 남는다.
 - 곡을 추가한 묶음(배치)은 DB에 남기지 않는다. 추가한 때는 곡의 `created_at`이다.
 - 고치지 말 말은 어느 곡에도 딸리지 않는다.
+- 가수의 다른 이름(별칭) 하나는 쓸 이름 하나를 가리킨다. 어느 곡에도 딸리지 않는다(ADR-0015).
+- 수정 한 번이 별칭 여럿의 쓸 이름을 바꿀 수 있다. 되돌리려고 별칭마다 바뀌기 전 쓸 이름을 남긴다.
 
 ```mermaid
 erDiagram
@@ -25,10 +27,12 @@ erDiagram
   TRACK ||--o{ TRACK_CHANGE : "바뀌기 전 값"
   ALBUM ||--o{ TRACK_CHANGE : "바뀌기 전 앨범"
   CHANGE_SET ||--o{ LYRICS_EDIT : "밀어낸 옛 교정"
+  CHANGE_SET ||--o{ ARTIST_ALIAS_CHANGE : "바뀐 별칭"
+  ARTIST_ALIAS ||--o{ ARTIST_ALIAS_CHANGE : "바뀌기 전 쓸 이름"
   LYRICS_KEEP
 ```
 
-가수는 표로 나누지 않는다. 출처 표기를 그대로 둔다("성시경, 아이유"는 한 글자열이다). 목록을 컬럼 하나에 넣지 않고 JSON 컬럼을 쓰지 않는다.
+가수는 표로 나누지 않는다. 출처 표기를 그대로 둔다("성시경, 아이유"는 한 글자열이다). 목록을 컬럼 하나에 넣지 않고 JSON 컬럼을 쓰지 않는다. 별칭 표(`artist_alias`)도 가수 표가 아니다. 들어온 이름 하나(한 사람이나 한 팀)를 어느 표기로 쓸지만 기억한다. `가, 나` 같은 묶음은 넣지 않는다.
 
 ## 2. 논리
 
@@ -44,6 +48,8 @@ erDiagram
 | `lyrics_keep` | 고치지 말 말 하나 | `word` | 없음 | 없음 |
 | `change_set` | 한 번의 수정이나 삭제 | `change_set_id` | 종류, 때, 되돌린 때 | 없음 |
 | `track_change` | 그 수정에서 한 곡의 바뀌기 전 값 | (`change_set_id`, `track_id`) | 바뀌기 전 표기, 앨범, 가사, 도장, mp3 | 지금 값은 `track`. 이것은 되돌리기용 옛 값이다 |
+| `artist_alias` | 들어온 가수 이름 하나와 쓸 이름 | `alias_key`(비교용 이름) | 들어온 표기 `alias`, 쓸 이름 `artist`, 적은 때 | 쓸 이름은 곡의 `track.artist`에도 있다. 곡의 원본은 `track`, 이 표는 다음에 들어올 이름을 어떻게 쓸지의 원본이다 |
+| `artist_alias_change` | 어느 수정이 바꾼 쓸 이름의 옛 값 | (`change_set_id`, `alias_key`) | 바뀌기 전 `artist` | 지금 값은 `artist_alias`. 이것은 되돌리기용 옛 값이다 |
 | `schema_migration` | 적용한 마이그레이션 하나 | `version` | 파일 지문, 적용한 때 | 파일은 저장소 `db/migrations/` |
 
 - `file` 표는 없앤다(ADR-0011의 D1에는 있었다). 앨범아트는 `album`에, mp3의 위치와 지문은 `track`에 딸린다.
@@ -52,6 +58,8 @@ erDiagram
 - 삭제는 `deleted_at`을 적는다. 7일 뒤 행과 mp3를 함께 완전히 지운다. 그때까지 플레이리스트의 행은 두지만 화면에는 보이지 않는다.
 - 곡·앨범 번호(`track_id`, `album_id`)는 자동 번호다. 지운 번호를 다시 쓰지 않고, 사용자에게 보이지 않는다(화면, 알림, 오류 글, 내려받는 파일 이름, 명령줄 출력). 서버와 화면 사이의 내부 값으로만 쓴다.
 - 가사를 바꾸는 수정은 옛 `lyrics_edit` 행을 지우지 않고 그 행에 수정의 `change_set_id`를 적는다. 되돌리면 지금 기록을 지우고 옛 행의 번호를 비운다. 지금 기록을 읽는 조회는 `change_set_id`가 널인 것만 본다.
+- 별칭: "다른 가수예요"라고 답하면 `artist`에 들어온 이름을 그대로 적는다(다시 묻지 않으려고). 보관함의 가수를 고르지 않고 새 가수로 넣은 이름은 적지 않는다. 답은 새 곡을 저장하는 트랜잭션에서 적는다.
+- 앱에서 가수 한 명의 표기를 고쳐 지우지 않은 곡에 옛 표기가 하나도 남지 않으면, 같은 트랜잭션에서 그 표기를 쓸 이름으로 둔 별칭의 `artist`를 새 표기로 바꾸고 옛 값을 `artist_alias_change`에 남긴다. 되돌리면 옛 값으로 돌리고 그 행을 지운다.
 - 되돌리기는 7일 안의 `change_set`에만 된다. 7일이 지난 `change_set`과 `track_change`는 지운다. 어느 곡도, 어느 `track_change`도 가리키지 않는 mp3 객체는 지운다.
 
 ### 원본과 파생물
@@ -109,6 +117,12 @@ erDiagram
 | | `verdict` | `VARCHAR2(10)` | 널 | `맞음`, `틀림`, `모름`, `규칙` |
 | | `change_set_id` | `NUMBER(10)` | 널 | FK `change_set`(ON DELETE CASCADE), 인덱스. 널이면 지금 기록 |
 | `lyrics_keep` | `word` | `VARCHAR2(200 CHAR)` | 아님 | PK, 이름 규칙 |
+| `artist_alias` | `alias_key` | `VARCHAR2(1000 CHAR)` | 아님 | PK. `= LOWER(값)`. 앱이 `ingest.key`(공백, 금지 문자, 대소문자, 자모 분리 차이를 없앰)에 파이썬 `str.lower`를 더해 만든다 |
+| | `alias`, `artist` | `VARCHAR2(1000 CHAR)` | 아님 | 이름 규칙(`track.artist`와 같음) |
+| | `created_at` | `TIMESTAMP(6)` | 아님 | UTC |
+| `artist_alias_change` | `change_set_id` | `NUMBER(10)` | 아님 | PK(둘)의 앞, FK `change_set`(ON DELETE CASCADE) |
+| | `alias_key` | `VARCHAR2(1000 CHAR)` | 아님 | PK(둘)의 뒤, FK `artist_alias`(ON DELETE CASCADE), 인덱스 |
+| | `artist` | `VARCHAR2(1000 CHAR)` | 아님 | 바뀌기 전 쓸 이름. 이름 규칙 |
 | `change_set` | `change_set_id` | `NUMBER(10)` | 아님 | PK. 시퀀스 `change_set_seq`. 앱이 커밋 전에 받아 진행 기록에 적는다 |
 | | `kind` | `VARCHAR2(10)` | 아님 | `수정`, `삭제` |
 | | `changed_at`, `undone_at` | `TIMESTAMP(6)` | 앞은 아님 | `undone_at >= changed_at` |
@@ -150,4 +164,5 @@ DB 제품과 상관없는 형식이다.
 - `files/<sha256>`: 앨범아트와 완성 mp3. 이름은 내용의 sha256이다. 곡명을 쓰지 않는다. 내용이 같으면 한 번만 올린다.
 - `manifests/<때>.json`: 그때의 표 파일과 지문, 가리키는 파일 목록과 지문. 맨 마지막에 올린다. 최근 30개를 둔다.
 - 어느 manifest도 가리키지 않는 파일만 지운다.
+- 새 표가 생기기 전의 백업에는 그 표의 파일이 없다. 복원은 그 표를 0줄로 보고 되살린다(`artist_alias`, `artist_alias_change`는 0003부터). 원래 있던 표가 빠진 백업은 깨진 것으로 보고 멈춘다.
 - 복원(`just ptah restore`)은 빈 DB에만 된다. 곡이 있는 DB는 거부한다.

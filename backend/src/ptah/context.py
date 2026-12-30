@@ -194,6 +194,7 @@ class Context:
         self.backups = Backups(self._back_up, quiet)
         self.alerts: list[str] = []  # 고아 정리가 지우지 않고 알린 것
         self._listing: dict[str, int] | None = None  # 버킷 목록(바뀌면 다시 읽는다)
+        self.generation = 0  # 보관함이 바뀔 때마다 는다(노래 추가 표가 다시 읽는다)
         self._listing_lock = threading.Lock()
 
     def usage(self) -> dict[str, int]:
@@ -213,6 +214,7 @@ class Context:
 
     def changed(self, art: bool = False) -> None:
         """보관함이 바뀌었다."""
+        self.generation += 1
         if art:
             self.art.forget()
         with self._listing_lock:

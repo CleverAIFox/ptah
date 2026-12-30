@@ -7,7 +7,7 @@ import hashlib
 import oracledb
 import pytest
 
-from ptah.library import Change, EditRow, Library, Mp3, NewSong, Refused
+from ptah.library import Alias, Change, EditRow, Library, Mp3, NewSong, Refused
 
 from .conftest import OWNER
 
@@ -289,6 +289,8 @@ def test_dump_reads_one_moment(lib: Library) -> None:
         "lyrics_keep",
         "change_set",
         "track_change",
+        "artist_alias",
+        "artist_alias_change",
     }
     assert "art" not in tables["album"][0]
     assert lib.art_by_sha(tables["album"][0]["art_sha256"]) == JPEG
@@ -298,3 +300,50 @@ def test_db_bytes_counts_the_owner_tables(lib: Library) -> None:
     """앱 사용자로 붙어도 주인 스키마의 표 크기를 잰다(18GB 경고에 쓴다)."""
     add(lib, song("크기"))
     assert lib.db_bytes() > 0
+
+
+# ── 가수 별칭(ADR-0015)
+def _alias(alias: str, artist: str) -> Alias:
+    from ptah.artists import alias_key
+
+    return Alias(alias_key(alias), alias, artist)
+
+
+def test_alias_is_saved_with_the_songs(lib: Library) -> None:
+    add(lib, song("가", "가나"))
+    lib.add([song("나", "가나")], [_alias("GANA(가나)", "가나")])
+    assert {k: (a.alias, a.artist) for k, a in lib.aliases().items()} == {
+        "gana(가나)": ("GANA(가나)", "가나")
+    }
+    lib.add([song("다", "다른 이")], [_alias("GANA(가나)", "GANA(가나)")])
+    assert lib.aliases()["gana(가나)"].artist == "GANA(가나)"  # 다시 답하면 바꾼다
+
+
+def test_failed_save_keeps_no_answer(lib: Library) -> None:
+    add(lib, song("가", "가나"))
+    with pytest.raises(Exception):  # noqa: B017, PT011 - 같은 곡: 저장이 통째로 취소된다
+        lib.add([song("가", "가나")], [_alias("GANA", "가나")])
+    assert lib.aliases() == {}
+
+
+def test_alias_follows_a_full_rename_and_undo_restores(lib: Library) -> None:
+    a, b = add(lib, song("가", "가나"), song("나", "가나, 을"))
+    lib.add([song("다", "병")], [_alias("GANA", "가나")])
+    one = lib.edit([a], Change(artist="가나다"), {a: mp3("1가")})
+    assert lib.aliases()["gana"].artist == "가나"  # 다른 곡에 옛 표기가 남았다
+    lib.undo(one)
+    full = lib.edit([a, b], Change(artist="가나다"), {a: mp3("2가"), b: mp3("2나")})
+    # 첫 곡의 자리가 `가나 → 가나다`를 알리고, 옛 표기가 하나도 남지 않았다
+    assert lib.aliases()["gana"].artist == "가나다"
+    lib.undo(full)
+    assert lib.aliases()["gana"].artist == "가나"
+    c = lib.edit([b], Change(artist="가나다, 을"), {b: mp3("3나")})
+    assert lib.aliases()["gana"].artist == "가나"  # 첫 곡에 남았다
+    d = lib.edit([a], Change(artist="가나다"), {a: mp3("3가")})
+    assert lib.aliases()["gana"].artist == "가나다"  # 이제 옛 표기가 하나도 없다
+    assert lib.dump()["artist_alias_change"]
+    lib.undo(d)
+    assert lib.aliases()["gana"].artist == "가나"
+    assert lib.dump()["artist_alias_change"] == []
+    lib.undo(c)
+    assert lib.aliases()["gana"].artist == "가나"

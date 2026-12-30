@@ -41,6 +41,8 @@ NO_READ = (
 
 
 MISSING = "파일을 찾지 못했어요. 그 자리에 있는지 보고 다시 골라 주세요"
+ART_MISSING = "앨범아트가 없어요. 파일 이름은 `앨범.jpg`예요"
+MP3_MISSING = "mp3가 없어요. 파일 이름은 `가수-곡명.mp3`예요"
 
 
 class Problem(Exception):
@@ -211,6 +213,7 @@ class Planned:
     rate: str | None = None  # 48kHz가 아니면 "48kHz로 맞춰요"
     exists: bool = False
     problems: list[str] = field(default_factory=list)
+    art_album: int | None = None  # 보관함의 그림을 쓸 앨범(ADR-0015). 보이지 않는다
 
     def view(self) -> dict[str, object]:
         """화면에 줄 모양(api.ts의 Planned)."""
@@ -263,6 +266,8 @@ class Basket:
         self.assigned: dict[str, str] = {}  # 파일 id → 곡 key
         self.fixed: dict[str, Entry] = {}  # 곡 key → 고친 값
         self.removed: set[str] = set()
+        self.picks: dict[str, str] = {}  # 정할 것의 답(classify.Answers)
+        self.kept: set[str] = set()  # 그대로 두기를 누른 표기 바꾸기
         self.version = 0
         self._ids = count(1)
 
@@ -401,6 +406,22 @@ class Basket:
         self.fixed[song] = entry
         self._changed()
 
+    def answer(self, question: str, value: str | None) -> None:
+        """정할 것에 답한다. None이면 답을 지운다."""
+        if value is None:
+            self.picks.pop(question, None)
+        else:
+            self.picks[question] = value
+        self._changed()
+
+    def keep(self, rename: str, on: bool) -> None:
+        """표기 바꾸기에 그대로 두기를 누르거나 푼다."""
+        if on:
+            self.kept.add(rename)
+        else:
+            self.kept.discard(rename)
+        self._changed()
+
     def remove(self, song: str) -> None:
         """곡을 이번 넣기에서 뺀다."""
         self.removed.add(song)
@@ -516,7 +537,7 @@ def _pair(basket: Basket, known: set[tuple[str, str]]) -> Plan:
             "mp3",
             [p for p in mine if p.kind == "mp3"],
             mp3s.get(key(f"{e.artist}-{e.title}"), []),
-            "mp3가 없어요. 파일 이름은 `가수-곡명.mp3`예요",
+            MP3_MISSING,
         )
         own = [p for p in mine if p.kind == "lyrics"]
         by_name = heads.get(ident, []) or texts.get(key(f"{e.title}({e.artist})"), [])
@@ -534,7 +555,7 @@ def _pair(basket: Basket, known: set[tuple[str, str]]) -> Plan:
             "앨범아트",
             [p for p in mine if p.kind == "art"],
             arts.get(key(e.album), []),
-            "앨범아트가 없어요. 파일 이름은 `앨범.jpg`예요",
+            ART_MISSING,
         )
         for p in (s.mp3, s.lyrics, s.art):
             if p:
@@ -550,7 +571,8 @@ def _pair(basket: Basket, known: set[tuple[str, str]]) -> Plan:
                 s.quality = _quality(s.mp3.path)
                 s.rate = _rate(s.mp3.path)
                 gap = abs(s.mp3_seconds - e.duration_ms / 1000)
-                if gap >= LENGTH_LIMIT_SEC:
+                # 48kHz가 아닌 곡은 맞춘 뒤의 길이로 판단한다(classify)
+                if gap >= LENGTH_LIMIT_SEC and s.rate is None:
                     s.problems.append(f"적은 길이와 mp3 길이가 {gap:.1f}초 달라요")
 
     for p in files:

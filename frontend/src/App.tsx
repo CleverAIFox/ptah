@@ -715,6 +715,18 @@ function JobCard({
 					</span>
 				) : null}
 			</div>
+			{end && job.parts && job.parts.length > 1 && (
+				<ul className="flex flex-col gap-0.5 text-xs">
+					{job.parts.map((p) => (
+						<li
+							key={p.name}
+							className={p.ok ? "text-muted-foreground" : "text-warn"}
+						>
+							{p.name}: {p.message}
+						</li>
+					))}
+				</ul>
+			)}
 			{end && job.problems.length > 0 && (
 				<ul className="text-warn list-disc pl-4 text-xs">
 					{job.problems.slice(0, 5).map((x) => (

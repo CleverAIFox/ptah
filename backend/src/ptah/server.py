@@ -28,9 +28,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import batch, edits, golden, mp3, resample
+from . import batch, classify, edits, golden, jobs, mp3, musicbrainz, resample, together
 from .context import Context
-from .ingest import Basket, Entry, Problem, mp3_seconds, parse_length, view
+from .ingest import Basket, Entry, Plan, Problem, mp3_seconds, parse_length, view
 from .judge import JUDGE_VERSION, undo
 from .layout import LAYOUT_VERSION, space
 from .library import DB_WARN, Change, EditRow, LibraryProblem
@@ -85,6 +85,7 @@ class Job:
     problems: list[str] = field(default_factory=list)
     message: str = ""  # 끝났을 때 보일 한 줄
     left: list[str] = field(default_factory=list)  # 지우지 못하고 남은 것
+    parts: list[dict[str, object]] = field(default_factory=list)  # 일마다의 결과
 
     def progress(self, step: int, stage: str, done: int, total: int, text: str) -> None:
         """batch.Progress와 같은 모양."""
@@ -104,6 +105,7 @@ class Job:
             "problems",
             "message",
             "left",
+            "parts",
         )
         return {k: getattr(self, k) for k in keys}
 
@@ -221,6 +223,20 @@ class Line(BaseModel):
         return Entry(title, artist, album, parse_length(self.length), self.source)
 
 
+class Answer(BaseModel):
+    """정할 것의 답. value가 없으면 답을 지운다."""
+
+    id: str
+    value: str | None = None
+
+
+class Keep(BaseModel):
+    """표기 바꾸기의 그대로 두기."""
+
+    id: str
+    keep: bool
+
+
 class Assign(BaseModel):
     """짝이 없는 파일을 곡에 붙인다."""
 
@@ -312,16 +328,25 @@ def _song(r: dict[str, Any]) -> dict[str, object]:
 Opener = Callable[[Callable[[str, float], None]], Context]
 
 
+def _listen_folder(where: edits.Where) -> Path:
+    """노래 추가 표가 mp3를 48kHz로 맞춰 보는 자리. 잰 뒤 바로 지운다."""
+    folder = (where.work_dir or jobs.WORK) / "듣기"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return folder
+
+
 def create_app(
     open_context: Opener,
     port: int = PORT,
     window: Window | None = None,
     tools: Callable[[Context, Job], batch.Tools] | None = None,
     where: edits.Where | None = None,
+    hints: Any = None,
 ) -> FastAPI:
     """서버를 만든다. 보관함은 `open_context`가 연다(깨우기 포함, 따로 도는 줄에서)."""
     app = FastAPI(title="Ptah", docs_url=None, redoc_url=None, openapi_url=None)
     where = where or edits.Where()
+    hints = hints or musicbrainz.Lookup()  # 처음 보는 가수의 후보(ADR-0015)
     hosts, origins = _names(port)
     basket = Basket()
     app.state.basket = basket
@@ -374,7 +399,14 @@ def create_app(
         """저장까지 마친(또는 저장됐는지 모르는) 묶음은 켤 때 스스로 이어 한다.
 
         백업, 대조, 삭제는 로컬 AI가 필요 없다. 저장 전의 묶음은 화면이 묻는다.
+        함께 넣기가 묶음의 기록을 쓰기 전에 꺼졌으면 먼저 쓴다(together.restore).
         """
+        c = opened["ctx"]
+        if c is not None:
+            try:
+                together.restore(batch_tools(c, Job("잇기")))
+            except Exception as e:  # noqa: BLE001 - 열기를 막지 않는다
+                log.warning("함께 넣기를 잇지 못함: %s", type(e).__name__)
         for id in batch.pending(where.jobs_dir):
             try:
                 state = batch.load(id, where.jobs_dir)
@@ -385,6 +417,9 @@ def create_app(
                 with contextlib.suppress(HTTPException):
                     resume_batch()
                 return
+        if together.pending(where.jobs_dir) and not batch.pending(where.jobs_dir):
+            with contextlib.suppress(HTTPException):
+                resume_batch()  # 남은 것이 mp3 바꾸기뿐이면 로컬 AI 없이 잇는다
 
     app.state.reopen = reopen
     app.state.job = lambda: jobs["job"]
@@ -819,15 +854,42 @@ def create_app(
         return start("원래대로", run)
 
     # ── 노래 추가
-    def plan() -> dict[str, object]:
+    shelf: dict[str, Any] = {"gen": -1, "shelf": None}
+    ears = classify.Ears(lambda: _listen_folder(where))
+
+    def the_shelf(c: Context) -> classify.Shelf:
+        """보관함의 모습. 보관함이 바뀌었을 때만 다시 읽는다(별칭 표도 한 번에)."""
+        if shelf["gen"] != c.generation or shelf["shelf"] is None:
+            shelf["shelf"] = classify.Shelf.read(c.lib.songs(), c.lib.aliases())
+            shelf["gen"] = c.generation
+        return shelf["shelf"]
+
+    def sorted_plan() -> tuple[Plan, classify.Sorted | None]:
+        p = basket.plan()
         c = opened["ctx"]
-        known: set[tuple[str, str]] = set()
-        if c is not None:
-            pairs = [
-                (s.entry.artist, s.entry.title) for s in basket.plan().songs if s.entry
-            ]
-            known = {(a.lower(), t.lower()) for a, t in c.lib.exists(pairs)}
-        return view(basket.plan(known), basket.version)
+        if c is None:
+            return p, None
+        answers = classify.Answers(basket.picks, basket.kept)
+        return p, classify.sort(p, the_shelf(c), answers, ears, hints.get)
+
+    def plan() -> dict[str, object]:
+        p, done = sorted_plan()
+        c = opened["ctx"]
+        if done is None or c is None:
+            return view(p, basket.version)
+        out = view(p, basket.version + hints.ticks + c.generation)
+        unused = done.unused
+        out["files"] = [
+            {"id": f.id, "name": f.name, "kind": f.kind, "unused": f.id in unused}
+            for f in p.files
+        ]
+        out["songs"] = [r.view() for r in done.rows]
+        out["counts"] = done.counts()
+        out["summary"] = classify.counted(done.rows)
+        out["open"] = done.open
+        out["ready"] = done.ready
+        out["checking"] = hints.progress(done.waiting)
+        return out
 
     @app.get("/api/ingest")
     def show_plan() -> dict[str, object]:
@@ -875,6 +937,16 @@ def create_app(
             return plan()
 
         return guard(write)
+
+    @app.post("/api/ingest/answer")
+    def decide(body: Answer) -> dict[str, object]:
+        basket.answer(body.id, body.value)
+        return guard(plan)
+
+    @app.post("/api/ingest/keep")
+    def keep(body: Keep) -> dict[str, object]:
+        basket.keep(body.id, body.keep)
+        return guard(plan)
 
     @app.post("/api/ingest/remove")
     def remove(body: SongKey) -> dict[str, object]:
@@ -924,26 +996,42 @@ def create_app(
 
         return serving()
 
-    def _finish(job: Job, state: batch.State) -> int:
-        job.left = state.left
-        n = len(state.track_ids)
-        job.message = f"{n}곡을 추가했어요"
+    def _finish(job: Job, record: together.Record) -> int:
+        job.left = record.left
+        job.message, job.parts = together.summary(record)
+        job.problems = together.problems(record)
         basket.clear()
-        ctx().changed()
-        return 0
+        ctx().changed(art=True)
+        return 0 if all(part["ok"] for part in job.parts) else 1
+
+    def _swapping(job: Job) -> Callable[[int, int, str], None]:
+        def say(done: int, total: int, text: str) -> None:
+            job.progress(0, "mp3 바꾸는 중", done, total, text)
+
+        return say
 
     @app.post("/api/batch")
     def add() -> dict[str, object]:
-        """일곱 단계로 곡을 넣는다."""
-        the_plan = guard(lambda: basket.plan())
-        if not the_plan.ready:
-            raise HTTPException(400, "맞지 않는 곡이 있어요. 아직 추가하지 않았어요")
+        """새 곡은 일곱 단계로 넣고, mp3 바꾸기는 따로 저장한다(ADR-0015)."""
+        the_plan, done = guard(sorted_plan)
+        if done is None:
+            raise HTTPException(503, WAKING)
+        if not done.ready:
+            raise HTTPException(
+                400, "정할 것이나 맞지 않는 곡이 있어요. 아직 추가하지 않았어요"
+            )
+        new = classify.batch_plan(the_plan, done)
+        kept = [Path(f.path) for f in done.left if f.path]
 
         def run(job: Job) -> int:
             c = ctx()
-            with _serving():
-                state = batch.run(the_plan, batch_tools(c, job))
-            return _finish(job, state)
+            tools = batch_tools(c, job)
+            serving = _serving() if new.songs else contextlib.nullcontext()
+            with serving:
+                record = together.run(
+                    new, done.swaps, tools, done.aliases, kept, _swapping(job)
+                )
+            return _finish(job, record)
 
         return start("노래 추가", run)
 
@@ -954,14 +1042,26 @@ def create_app(
 
     def resume_batch() -> dict[str, object]:
         waiting = batch.pending(where.jobs_dir)
-        if not waiting:
+        groups = together.pending(where.jobs_dir)
+        if not waiting and not groups:
             raise HTTPException(400, "계속할 노래 추가가 없어요")
 
         def run(job: Job) -> int:
             c = ctx()
-            with _serving():
-                state = batch.resume(waiting[0], batch_tools(c, job))
-            return _finish(job, state)
+            tools = batch_tools(c, job)
+            state: batch.State | None = None
+            if waiting:
+                with _serving():
+                    state = batch.resume(waiting[0], tools)
+            records = [together.resume(g, tools, _swapping(job)) for g in groups]
+            if records:
+                return _finish(job, records[-1])
+            assert state is not None
+            job.left = state.left
+            job.message = f"{len(state.track_ids)}곡을 추가했어요"
+            basket.clear()
+            c.changed()
+            return 0
 
         return start("노래 추가", run)
 
@@ -973,6 +1073,9 @@ def create_app(
             c = ctx()
             for id in batch.pending(where.jobs_dir):
                 batch.abandon(id, batch_tools(c, Job("치우기")))
+            if together.pending(where.jobs_dir):  # 남은 mp3 바꾸기를 잇는다
+                with contextlib.suppress(HTTPException):
+                    resume_batch()
             return {"pending": batch.pending(where.jobs_dir)}
 
         try:

@@ -27,10 +27,14 @@ ORDER = (
     "playlist",
     "playlist_track",
     "lyrics_keep",
+    "artist_alias",
     "change_set",
     "track_change",
+    "artist_alias_change",
     "lyrics_edit",
 )
+# 0003에서 더한 표. 그 전의 백업에는 없으니 0줄로 본다. 다른 표가 빠졌으면 깨진 백업이다
+LATER = ("artist_alias", "artist_alias_change")
 _IDENTITY = {
     "album": "album_id",
     "track": "track_id",
@@ -95,13 +99,16 @@ def restore(
         backup.BackupError: 백업이 없거나 깨졌다.
     """
     got = backup.read(bucket, name)
+    if missing := [t for t in ORDER if t not in got.tables and t not in LATER]:
+        raise backup.BackupError(f"백업에 표가 빠졌어요: {', '.join(missing)}")
     cur = owner.cursor()
     if not _empty(cur):
         raise RestoreProblem("곡이 있는 보관함에는 되살리지 않아요. 빈 DB에만 해요")
     counts: dict[str, int] = {}
     try:
         for table in ORDER:  # 번호는 백업 그대로 둔다(비어 있는 번호가 있어도)
-            rows = [{k: _when(v) for k, v in r.items()} for r in got.tables[table]]
+            given = got.tables.get(table, [])  # LATER의 표는 옛 백업에 없다
+            rows = [{k: _when(v) for k, v in r.items()} for r in given]
             if table == "album":
                 for r in rows:
                     art = got.file(str(r["art_sha256"]))

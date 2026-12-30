@@ -32,6 +32,8 @@ APP_TABLES = (
     "lyrics_keep",
     "change_set",
     "track_change",
+    "artist_alias",
+    "artist_alias_change",
 )
 APP_SEQUENCES = ("change_set_seq",)
 APP_FUNCTIONS = ("ptah_bytes",)

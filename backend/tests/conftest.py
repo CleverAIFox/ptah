@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fakes import JPEG, mp3
 
-from ptah import gemma, jobs
+from ptah import gemma, jobs, musicbrainz
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +28,12 @@ def own_state(
     monkeypatch.setattr(jobs, "WORK", tmp_path_factory.mktemp("work"))
     # 맥의 Ollama는 다른 일과 함께 쓴다. 시험은 모델을 돌리지 않고 닿지 않는 자리를 본다
     monkeypatch.setattr(gemma, "URL", "http://127.0.0.1:9")
+    # 진짜 MusicBrainz에 묻지 않는다. 묻는 시험은 가짜 fetch를 넘긴다
+    monkeypatch.setattr(musicbrainz, "fetch", _no_musicbrainz)
+
+
+def _no_musicbrainz(_name: str) -> dict[str, object]:
+    raise ConnectionError("시험은 MusicBrainz에 닿지 않는다")
 
 
 @pytest.fixture

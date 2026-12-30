@@ -122,6 +122,18 @@ class NewSong:
 
 
 @dataclass(frozen=True)
+class Alias:
+    """가수 이름 하나(`alias`)를 어느 표기(`artist`)로 쓸지.
+
+    열쇠는 `artists.alias_key`다.
+    """
+
+    key: str
+    alias: str
+    artist: str
+
+
+@dataclass(frozen=True)
 class Change:
     """여러 곡을 한 번에 고칠 값. None인 칸은 그대로 둔다."""
 
@@ -325,13 +337,25 @@ class Library:
         }
 
     # ── 넣기
-    def add(self, songs: Sequence[NewSong]) -> list[int]:
+    def add(self, songs: Sequence[NewSong], aliases: Sequence[Alias] = ()) -> list[int]:
         """한 묶음의 곡을 한 트랜잭션으로 넣고 번호를 돌려준다.
+
+        `aliases`는 이 묶음에서 받은 가수 답이다. 곡과 같은 트랜잭션에 적어,
+        저장이 취소되면 답도 남지 않는다(ADR-0015).
 
         Raises:
             Refused: 한 곡이라도 규칙에 맞지 않는다. 아무것도 넣지 않았다.
         """
         with self._tx() as cur:
+            if aliases:
+                cur.executemany(
+                    """MERGE INTO artist_alias a USING (SELECT :1 AS k, :2 AS alias,
+                      :3 AS artist FROM dual) n ON (a.alias_key = n.k)
+                    WHEN MATCHED THEN UPDATE SET a.alias = n.alias, a.artist = n.artist
+                    WHEN NOT MATCHED THEN INSERT (alias_key, alias, artist)
+                      VALUES (n.k, n.alias, n.artist)""",
+                    [[a.key, a.alias, a.artist] for a in aliases],
+                )
             ids: list[int] = []
             for s in songs:
                 album_id = _album(cur, s.album, s.art, s.art_mime)
@@ -396,6 +420,7 @@ class Library:
             raise Refused("앨범아트의 형식이 없어요")
         with self._tx() as cur:
             change_set = _change_set(cur, "수정", ids, change_set_id)
+            old_artists = _artists_of(cur, ids) if change.artist is not None else set()
             for track_id in ids:
                 cur.execute(
                     """SELECT a.title, a.album_id, a.art_mime FROM track t
@@ -460,6 +485,8 @@ class Library:
                     )
                 if edits and track_id in edits:
                     _add_edits(cur, track_id, edits[track_id])
+            if change.artist is not None:
+                _follow_aliases(cur, change_set, old_artists, change.artist)
             return change_set
 
     def delete(self, track_ids: Sequence[int], change_set_id: int | None = None) -> int:
@@ -579,6 +606,7 @@ class Library:
                             [[t] for t in changed],
                         )
                     _restore(cur, change_set_id)
+                    _restore_aliases(cur, change_set_id)
                     cur.execute(
                         "UPDATE lyrics_edit SET change_set_id = NULL"
                         " WHERE change_set_id = :c",
@@ -819,6 +847,9 @@ class Library:
             "change_set": "SELECT * FROM change_set ORDER BY change_set_id",
             "track_change": "SELECT * FROM track_change"
             " ORDER BY change_set_id, track_id",
+            "artist_alias": "SELECT * FROM artist_alias ORDER BY alias_key",
+            "artist_alias_change": "SELECT * FROM artist_alias_change"
+            " ORDER BY change_set_id, alias_key",
         }
         for attempt in range(10):
             try:
@@ -844,6 +875,14 @@ class Library:
             {"s": sha},
         )
         return found[0]["art"] if found else None
+
+    def aliases(self) -> dict[str, Alias]:
+        """별칭 표 전부. 노래 추가 표를 열 때 한 번에 읽어 메모리에서 쓴다."""
+        rows = self._rows("SELECT alias_key, alias, artist FROM artist_alias")
+        return {
+            str(r["alias_key"]): Alias(str(r["alias_key"]), r["alias"], r["artist"])
+            for r in rows
+        }
 
     def db_bytes(self) -> int:
         """이 스키마의 표와 색인이 쓰는 양."""
@@ -976,6 +1015,65 @@ def _blocked(cur: oracledb.Cursor, change_set_id: int) -> str:
     row = cur.fetchone()
     name = f": {row[0]} - {row[1]}" if row else ""
     return f"같은 이름의 곡이 이미 있어 되돌리지 못해요{name}"
+
+
+def _artists_of(cur: oracledb.Cursor, ids: Sequence[int]) -> set[str]:
+    cur.execute(
+        "SELECT DISTINCT artist FROM track WHERE track_id IN (SELECT COLUMN_VALUE FROM"
+        " TABLE(SYS.ODCINUMBERLIST(" + ", ".join(str(int(i)) for i in ids) + ")))"
+    )
+    return {str(r[0]) for r in cur.fetchall()}
+
+
+def _follow_aliases(
+    cur: oracledb.Cursor, change_set: int, old: set[str], new: str
+) -> None:
+    """가수 한 명의 표기를 고쳐 옛 표기가 보관함에 하나도 남지 않으면 별칭도 따른다.
+
+    고치기 전과 뒤의 사람 수가 같을 때 자리마다 견준다. 옛 쓸 이름은 되돌리려고
+    `artist_alias_change`에 남긴다(ADR-0015).
+    """
+    from .artists import people
+
+    after = people(new)
+    moves: dict[str, str | None] = {}
+    for artist in old:
+        before = people(artist)
+        if len(before) != len(after):
+            continue
+        for a, b in zip(before, after, strict=True):
+            if a != b:
+                moves[a] = (
+                    b if moves.get(a, b) == b else None
+                )  # 둘로 갈리면 두지 않는다
+    if not moves:
+        return
+    cur.execute("SELECT artist FROM track WHERE deleted_at IS NULL")
+    left = {p for (artist,) in cur.fetchall() for p in people(str(artist))}
+    for a, b in moves.items():
+        if b is None or a in left:
+            continue
+        cur.execute(
+            """INSERT INTO artist_alias_change (change_set_id, alias_key, artist)
+            SELECT :c, alias_key, artist FROM artist_alias WHERE artist = :a""",
+            c=change_set,
+            a=a,
+        )
+        cur.execute("UPDATE artist_alias SET artist = :b WHERE artist = :a", a=a, b=b)
+
+
+def _restore_aliases(cur: oracledb.Cursor, change_set_id: int) -> None:
+    """그 수정이 바꾼 별칭의 쓸 이름을 옛 값으로 돌린다."""
+    cur.execute(
+        """MERGE INTO artist_alias a USING (SELECT alias_key, artist
+          FROM artist_alias_change WHERE change_set_id = :c) o
+        ON (a.alias_key = o.alias_key)
+        WHEN MATCHED THEN UPDATE SET a.artist = o.artist""",
+        c=change_set_id,
+    )
+    cur.execute(
+        "DELETE FROM artist_alias_change WHERE change_set_id = :c", c=change_set_id
+    )
 
 
 def _keys(cur: oracledb.Cursor, ids: Sequence[int]) -> set[str]:

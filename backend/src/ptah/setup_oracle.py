@@ -600,3 +600,79 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+
+# 마이그레이션만 할 때 필요한 키체인 항목. 값은 읽기만 하고 출력하지 않는다
+MIGRATE_NEEDS = (
+    "ptah-db-wallet",
+    "ptah-db-wallet-password",
+    "ptah-db-owner-password",
+    "ptah-db-app-password",
+    "ptah-oci-config",
+    "ptah-oci-api-key",
+)
+
+
+def _counts(owner: Any) -> dict[str, int]:
+    """표마다 줄 수. 표가 아직 없으면 뺀다."""
+    cur = owner.cursor()
+    cur.execute("SELECT LOWER(table_name) FROM user_tables")
+    present = {r[0] for r in cur.fetchall()}
+    out: dict[str, int] = {}
+    for table in db.APP_TABLES:
+        if table in present:
+            cur.execute(f"SELECT COUNT(*) FROM {table}")
+            out[table] = int(cur.fetchone()[0])
+    return out
+
+
+def migrate_only(
+    connect: Callable[[], Any] | None = None,
+    wake: Callable[[], None] | None = None,
+    app: str | None = None,
+) -> int:
+    """`just ptah migrate`: 키체인의 지갑과 표 주인 비밀번호로 마이그레이션만 한다.
+
+    브라우저 로그인과 자원 확인(oracle-setup)은 하지 않는다. 멈춘 DB는 앱처럼 깨운다.
+    적용 전과 뒤에 표마다 줄 수를 보인다(값은 보이지 않는다). 원래 있던 표의 줄 수가
+    달라지면 실패로 끝낸다.
+    """
+    from .oracle import APP_USER, OWNER, WALLET_NAME, WALLET_PASSWORD_NAME, Database
+
+    missing = [n for n in MIGRATE_NEEDS if not keychain.read(n)]
+    if missing:
+        say(f"✕ 키체인에 없어요: {', '.join(missing)}")
+        return 1
+    say("키체인: 필요한 항목이 모두 있어요")
+
+    def wake_real() -> None:
+        database = Database()
+        try:
+            database.open(lambda text, done: say(f"{text} {done:.0%}"))
+        finally:
+            database.close()
+
+    def connect_real() -> Any:
+        return _connect(
+            OWNER,
+            _need("ptah-db-owner-password"),
+            base64.b64decode(_need(WALLET_NAME)),
+            _need(WALLET_PASSWORD_NAME),
+        )
+
+    (wake or wake_real)()
+    owner = (connect or connect_real)()
+    with owner:
+        before = _counts(owner)
+        done = db.migrate(owner, app or APP_USER)
+        after = _counts(owner)
+    say(f"마이그레이션: {', '.join(done) if done else '새로 할 것 없음'}")
+    changed = [t for t, n in before.items() if after.get(t) != n]
+    for table, n in after.items():
+        mark = "새 표" if table not in before else ("✕" if table in changed else "같음")
+        say(f"  {table}: {before.get(table, 0)} → {n} ({mark})")
+    if changed:
+        say(f"✕ 줄 수가 달라졌어요: {', '.join(changed)}")
+        return 1
+    say("✓ 원래 표의 줄 수가 그대로예요")
+    return 0
