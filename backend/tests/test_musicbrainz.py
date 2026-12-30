@@ -2,6 +2,7 @@
 
 import threading
 import urllib.error
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,19 +51,101 @@ def test_lookup_runs_behind_and_spaces_requests() -> None:
     assert look.ticks == 2 and look.progress(0) is None
 
 
-def test_failures_give_no_candidates() -> None:
-    def broken(name: str) -> dict[str, Any]:
-        if name == "503":
-            raise urllib.error.HTTPError("u", 503, "busy", {}, None)  # type: ignore[arg-type]
-        if name == "느림":
-            raise TimeoutError
-        raise ConnectionError
+class _Clock:
+    """요청 때와 쉰 초를 적는 가짜 시계."""
 
-    look = Lookup(broken, gap=0)
-    for n in ("503", "느림", "끊김"):
-        look.get(n)
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+        self.asked: list[float] = []
+
+    def sleep(self, s: float) -> None:
+        self.slept.append(s)
+        self.now += s
+
+
+def _busy(retry_after: str | None = None) -> urllib.error.HTTPError:
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return urllib.error.HTTPError("u", 503, "busy", headers, None)  # type: ignore[arg-type]
+
+
+def _lookup(answers: Sequence[object], clock: _Clock, tries: int = 4) -> Lookup:
+    """차례로 답하는(예외면 던지는) 가짜 MusicBrainz."""
+    left = iter(answers)
+
+    def fetch(_name: str) -> dict[str, Any]:
+        clock.asked.append(clock.now)
+        got = next(left)
+        if isinstance(got, BaseException):
+            raise got
+        return got  # type: ignore[return-value]
+
+    return Lookup(
+        fetch, gap=1.0, clock=lambda: clock.now, sleep=clock.sleep, tries=tries
+    )
+
+
+def test_busy_is_not_remembered_and_is_asked_again_slower() -> None:
+    clock = _Clock()
+    look = _lookup([_busy(), _busy(), RESULT], clock)
+    assert look.look("GANA") == ["가나", "GANA", "Gana Band"]
+    gaps = [b - a for a, b in zip(clock.asked, clock.asked[1:], strict=False)]
+    assert gaps == [2.0, 4.0]  # 간격을 늘린다. 1초보다 짧지 않다
+
+
+def test_retry_after_is_followed() -> None:
+    clock = _Clock()
+    look = _lookup([_busy("7"), RESULT], clock)
+    assert look.look("GANA") == ["가나", "GANA", "Gana Band"]
+    assert clock.asked[1] - clock.asked[0] == 7.0
+
+
+def test_timeouts_are_asked_again() -> None:
+    clock = _Clock()
+    look = _lookup([TimeoutError(), RESULT], clock)
+    assert look.look("GANA") == ["가나", "GANA", "Gana Band"]
+    assert len(clock.asked) == 2
+
+
+def test_still_busy_is_unchecked_not_none_and_can_be_asked_again() -> None:
+    clock = _Clock()
+    look = _lookup([_busy()] * 4 + [RESULT], clock)
+    look.get("GANA")
     look.wait()
-    assert [look.get(n) for n in ("503", "느림", "끊김")] == [[], [], []]
+    assert look.get("GANA") is classify.UNCHECKED  # 「후보 없음」과 다르다
+    assert len(clock.asked) == 4
+    assert all(b - a >= 1.0 for a, b in zip(clock.asked, clock.asked[1:], strict=False))
+    assert look.again() == 1  # 「다시 확인」
+    assert look.get("GANA") is None
+    look.wait()
+    assert look.get("GANA") == ["가나", "GANA", "Gana Band"]
+
+
+def test_offline_is_unchecked_at_once() -> None:
+    clock = _Clock()
+    look = _lookup([ConnectionError()], clock)
+    look.get("GANA")
+    look.wait()
+    assert look.get("GANA") is classify.UNCHECKED and len(clock.asked) == 1
+
+
+def test_a_refused_query_is_an_answer() -> None:
+    clock = _Clock()
+    bad = urllib.error.HTTPError("u", 400, "bad", {}, None)  # type: ignore[arg-type]
+    look = _lookup([bad], clock)
+    assert look.look("GANA") == []
+
+
+def test_unchecked_names_are_counted_but_do_not_block(tmp_path: Path) -> None:
+    line, f = new_song("셋", "GANA")
+    done = sort(
+        folder(tmp_path, [line], f).plan(),
+        shelf(known(1, "가", "가나")),
+        Answers(),
+        lambda p: Heard(180, "새", False),
+        lambda name: classify.UNCHECKED,
+    )
+    assert done.unchecked == 1 and done.waiting == 0 and done.ready
 
 
 def test_candidate_asks_but_never_merges(tmp_path: Path) -> None:
@@ -106,5 +189,5 @@ def test_slow_musicbrainz_does_not_hold_adding(tmp_path: Path) -> None:
 
 
 def test_tests_never_reach_the_real_service() -> None:
-    assert Lookup(gap=0).look("가나") == []  # conftest가 진짜 fetch를 막았다
+    assert Lookup(gap=0).look("가나") is None  # conftest가 진짜 fetch를 막았다
     assert classify.no_hints("가나") == []

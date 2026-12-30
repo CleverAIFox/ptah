@@ -104,6 +104,16 @@ export function Add({
 	const [over, setOver] = useState<FileKind | null>(null);
 	const [paste, setPaste] = useState<"list" | "lyrics" | null>(null);
 	const [only, setOnly] = useState("all");
+	// 가수 확인이 끝나기 전에 시작을 누르면 한 번 묻는다
+	const [early, setEarly] = useState(false);
+	const go = async () => {
+		try {
+			await api.add();
+			start();
+		} catch (e) {
+			say(e instanceof Problem ? e.message : "추가하지 못했어요");
+		}
+	};
 	const run = useCallback(
 		async (work: Promise<Plan>) => {
 			try {
@@ -478,6 +488,19 @@ export function Add({
 							가수 확인 중 {plan.checking.done}/{plan.checking.total}
 						</span>
 					)}
+					{!plan.checking && (plan.unchecked ?? 0) > 0 && (
+						<span className="text-muted-foreground ml-3">
+							확인하지 못한 가수 {plan.unchecked}명
+							<Button
+								variant="ghost"
+								size="xs"
+								className="ml-1"
+								onClick={() => run(api.recheck())}
+							>
+								다시 확인
+							</Button>
+						</span>
+					)}
 				</span>
 				<div className="ml-auto flex gap-2">
 					<Button variant="ghost" onClick={back}>
@@ -485,19 +508,37 @@ export function Add({
 					</Button>
 					<Button
 						disabled={!ready}
-						onClick={async () => {
-							try {
-								await api.add();
-								start();
-							} catch (e) {
-								say(e instanceof Problem ? e.message : "추가하지 못했어요");
-							}
-						}}
+						onClick={() => (plan.checking ? setEarly(true) : void go())}
 					>
 						{label}
 					</Button>
 				</div>
 			</footer>
+			<Dialog open={early} onOpenChange={setEarly}>
+				<DialogContent className="sm:max-w-md">
+					<DialogHeader>
+						<DialogTitle>
+							가수 확인이 아직 안 끝났어요. 그대로 시작할까요?
+						</DialogTitle>
+						<DialogDescription>
+							확인하지 못한 가수는 처음 보는 가수로 넣어요.
+						</DialogDescription>
+					</DialogHeader>
+					<DialogFooter>
+						<Button variant="outline" onClick={() => setEarly(false)}>
+							기다리기
+						</Button>
+						<Button
+							onClick={() => {
+								setEarly(false);
+								void go();
+							}}
+						>
+							그대로 시작
+						</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
 			<PasteDialog
 				kind={paste}
 				close={() => setPaste(null)}

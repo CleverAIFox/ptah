@@ -17,11 +17,13 @@ import json
 import logging
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from .classify import UNCHECKED, Unchecked
 from .ingest import key
 from .update import version
 
@@ -31,6 +33,9 @@ API = "https://musicbrainz.org/ws/2/artist/"
 SITE = "https://github.com/CleverAIFox/ptah"
 TIMEOUT = 8
 GAP = 1.0  # 요청 사이 최소 초
+TRIES = 4  # 잠깐의 실패에 이름마다 묻는 횟수
+MAX_WAIT = 60.0  # 다시 묻기 전에 기다리는 가장 긴 초
+BUSY = {429, 500, 502, 503, 504}  # 잠깐의 실패: 답으로 기억하지 않는다
 
 type Fetch = Callable[[str], dict[str, Any]]  # 이름 → 검색 결과(JSON)
 
@@ -68,7 +73,13 @@ def names_for(name: str, result: dict[str, Any]) -> list[str]:
 
 
 class Lookup:
-    """뒤에서 이름을 하나씩 찾는다. `get`은 기다리지 않는다."""
+    """뒤에서 이름을 하나씩 찾는다. `get`은 기다리지 않는다.
+
+    503, 429, 시간 초과처럼 잠깐의 실패는 답으로 기억하지 않는다. Retry-After가 있으면
+    그만큼, 없으면 간격을 늘려 이름마다 `TRIES`번까지 다시 묻는다. 요청 사이는 늘
+    `gap`초 이상이다. 그래도 못 물었거나 인터넷이 없으면 「확인하지 못함」으로 두고,
+    `again`을 부르면 다시 묻는다. 어느 경우든 노래 추가를 막지 않는다.
+    """
 
     def __init__(
         self,
@@ -76,31 +87,43 @@ class Lookup:
         gap: float = GAP,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        tries: int = TRIES,
     ) -> None:
         self._fetch, self._gap, self._clock, self._sleep = fetch, gap, clock, sleep
-        self._found: dict[str, list[str]] = {}  # key(이름) → 다른 이름들
+        self._tries = tries
+        self._found: dict[str, list[str]] = {}  # key(이름) → 다른 이름들(답)
+        self._failed: set[str] = set()  # 다 해도 묻지 못한 이름
         self._queue: list[str] = []
         self._asked: set[str] = set()
         self._lock = threading.Lock()
-        self._wake = threading.Event()
         self._last = -gap
         self._thread: threading.Thread | None = None
         self.ticks = 0  # 답이 하나 늘 때마다 는다(화면이 다시 읽게)
         self.total = 0  # 이번에 찾기로 한 이름 수
 
-    def get(self, name: str) -> list[str] | None:
-        """찾은 다른 이름들. 아직 모르면 None을 돌려주고 찾기를 건다."""
+    def get(self, name: str) -> list[str] | Unchecked | None:
+        """찾은 다른 이름들. 아직 모르면 None, 확인하지 못했으면 UNCHECKED."""
         k = key(name)
         with self._lock:
             if k in self._found:
                 return self._found[k]
+            if k in self._failed:
+                return UNCHECKED
             if k not in self._asked:
                 self._asked.add(k)
                 self._queue.append(name)
                 self.total += 1
                 self._start()
-        self._wake.set()
         return None
+
+    def again(self) -> int:
+        """확인하지 못한 이름을 다시 묻는다(「다시 확인」). 다시 묻는 수."""
+        with self._lock:
+            n = len(self._failed)
+            self._asked -= self._failed
+            self._failed.clear()
+            self.ticks += 1
+        return n
 
     def progress(self, waiting: int) -> dict[str, int] | None:
         """`가수 확인 중 12/60`에 쓸 수. 기다리는 이름이 없으면 None."""
@@ -120,27 +143,49 @@ class Lookup:
         while True:
             with self._lock:
                 if not self._queue:
-                    self._wake.clear()
                     self._thread = None
                     return
                 name = self._queue.pop(0)
-            wait = self._last + self._gap - self._clock()
-            if wait > 0:
-                self._sleep(wait)
-            self._last = self._clock()
             found = self.look(name)
             with self._lock:
-                self._found[key(name)] = found
+                if found is None:
+                    self._failed.add(key(name))
+                else:
+                    self._found[key(name)] = found
                 self.ticks += 1
 
-    def look(self, name: str) -> list[str]:
-        """한 이름을 찾는다. 어떤 실패든 후보 없음으로 넘긴다."""
-        try:
-            ask = self._fetch or globals()["fetch"]  # 시험이 모듈의 fetch를 막는다
-            return names_for(name, ask(name))
-        except Exception as e:  # noqa: BLE001 - 노래 추가를 막지 않는다
-            log.info("가수 확인을 건너뜀: %s", type(e).__name__)
-            return []
+    def _pace(self, at_least: float = 0.0) -> None:
+        """요청 사이를 `gap`초(또는 `at_least`초) 이상 띄운다."""
+        wait = max(self._last + self._gap - self._clock(), at_least)
+        if wait > 0:
+            self._sleep(wait)
+        self._last = self._clock()
+
+    def look(self, name: str) -> list[str] | None:
+        """한 이름을 찾는다. 답이 없으면(확인하지 못함) None."""
+        ask = self._fetch or globals()["fetch"]  # 시험이 모듈의 fetch를 막는다
+        delay = 0.0
+        for attempt in range(self._tries):
+            self._pace(delay)
+            try:
+                return names_for(name, ask(name))
+            except urllib.error.HTTPError as e:
+                if e.code not in BUSY:
+                    log.info("가수 확인을 건너뜀: HTTP %d", e.code)
+                    return []  # 묻는 모양이 틀렸다: 다시 물어도 같다
+                delay = _retry_after(e) or self._gap * 2 ** (attempt + 1)
+            except (TimeoutError, ValueError) as e:
+                log.info("가수 확인을 다시 함: %s", type(e).__name__)
+                delay = self._gap * 2 ** (attempt + 1)
+            except (urllib.error.URLError, OSError) as e:
+                if isinstance(getattr(e, "reason", None), TimeoutError):
+                    delay = self._gap * 2 ** (attempt + 1)
+                    continue
+                log.info("가수 확인을 못 함(연결 없음): %s", type(e).__name__)
+                return None  # 인터넷이 없다: 다시 물어도 지금은 같다
+            delay = min(delay, MAX_WAIT)
+        log.info("가수 확인을 못 함: %d번 물었어요", self._tries)
+        return None
 
     def wait(self, timeout: float = 5.0) -> None:
         """시험용: 걸린 찾기가 끝날 때까지 기다린다."""
@@ -150,3 +195,12 @@ class Lookup:
                 if not self._queue and self._thread is None:
                     return
             time.sleep(0.01)
+
+
+def _retry_after(e: urllib.error.HTTPError) -> float | None:
+    """Retry-After의 초. 없거나 날짜 모양이면 None."""
+    value = e.headers.get("Retry-After") if e.headers else None
+    try:
+        return min(float(value), MAX_WAIT) if value else None
+    except ValueError:
+        return None
