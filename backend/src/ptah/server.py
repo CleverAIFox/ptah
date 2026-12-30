@@ -514,7 +514,9 @@ def create_app(
                     "kind": last["kind"],
                     "songs": last["songs"],
                 },
-                "pending": batch.pending(where.jobs_dir),
+                # 기다리는 함께 넣기(디스크가 빠짐 등)도 「계속」으로 잇는다
+                "pending": batch.pending(where.jobs_dir)
+                + together.pending(where.jobs_dir),
             }
 
         return guard(read)

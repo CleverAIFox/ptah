@@ -530,6 +530,10 @@ def _ensure_file(work: jobs.Work, state: State, m: Made, lib: Library) -> Path:
     if target.exists() and art_file.exists():
         return target
     song = next(e for e in state.songs if e.key == m.key)
+    if any(
+        jobs.unplugged(Path(i.path)) and not Path(i.path).exists() for i in state.inputs
+    ):
+        raise BatchProblem(4, jobs.PLUG_IN)  # 작업 폴더가 날아갔고 원본이 빠졌다
     target, _, _, _ = _finish_mp3(song, m.lyrics or "", work.folder, _art_of(song, lib))
     if _sha(target) != m.mp3["key"]:
         raise BatchProblem(4, f"{m.artist} - {m.title}: 다시 만든 mp3가 달라요")
@@ -903,6 +907,9 @@ def clean(work: jobs.Work, state: State, tools: Tools) -> State:
         path = Path(item.path)
         tools.progress(7, STEPS[6], i - 1, len(state.inputs), path.name)
         pair = path.with_name(f"._{path.name}")
+        if not path.exists() and jobs.unplugged(path):
+            left.append(f"{path.name}: {jobs.PLUG_IN}")  # 기록을 두고 꽂은 뒤 지운다
+            continue
         try:
             if path.exists():
                 if path.stat().st_size != item.size or _sha(path) != item.sha256:
@@ -1016,6 +1023,8 @@ def _go(work: jobs.Work, state: State, tools: Tools) -> State:
             for i in state.inputs
             if not Path(i.path).exists() or _sha(Path(i.path)) != i.sha256
         ]
+        if changed and all(jobs.unplugged(Path(p)) for p in changed):
+            raise BatchProblem(3, jobs.PLUG_IN, changed)  # 기록을 둔다
         if changed:
             raise BatchProblem(
                 3, "고른 뒤 바뀌었거나 없어진 파일이 있어요. 다시 골라 주세요", changed
