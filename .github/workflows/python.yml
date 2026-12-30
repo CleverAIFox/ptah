@@ -16,8 +16,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - run: uv sync --locked
       # 인코더 이름표 시험이 지어낸 소리를 인코딩하고 앞뒤를 풀어 견준다(ADR-0014)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg lame
-      - run: uv sync --locked
       - run: uv run pyright
       - run: uv run pytest
