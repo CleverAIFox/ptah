@@ -341,6 +341,133 @@ describe("노래 추가", () => {
 	});
 });
 
+describe("노래 추가: 보관함과 맞추기", () => {
+	const row = (over: Record<string, unknown>) => ({
+		key: "s1",
+		title: "새벽",
+		artist: "여우",
+		album: "첫차",
+		length: "3:41",
+		source: "애플" as const,
+		mp3: "여우-새벽.mp3",
+		lyrics: "가사.txt",
+		art: null,
+		mp3Seconds: 221,
+		exists: false,
+		problems: [],
+		kind: "new" as const,
+		renames: [],
+		questions: [],
+		libraryArt: false,
+		notes: [],
+		open: 0,
+		...over,
+	});
+	it("정할 것을 다 고르기 전에는 시작할 수 없다", async () => {
+		plan = {
+			version: 3,
+			songs: [
+				row({
+					key: "s1",
+					kind: "decide",
+					open: 1,
+					questions: [
+						{
+							id: "artist:gana",
+							kind: "artist",
+							text: "GANA는 보관함의 가나와 같은 가수인가요?",
+							options: [
+								{ value: "가나", label: "같은 가수예요" },
+								{ value: "", label: "다른 가수예요" },
+							],
+							answer: null,
+							blocking: true,
+						},
+					],
+				}),
+				row({
+					key: "s2",
+					title: "아침",
+					libraryArt: true,
+					notes: ["보관함 그림을 써요"],
+					renames: [
+						{
+							id: "artist:Nova Kim",
+							field: "artist",
+							before: "Nova Kim",
+							after: "nova kim",
+							kept: false,
+						},
+					],
+				}),
+				row({
+					key: "file:f3",
+					title: "가곡",
+					artist: "갑",
+					kind: "replace",
+					lyrics: null,
+				}),
+			],
+			files: [
+				{ id: "f1", name: "노래.txt", kind: "list", unused: false },
+				{ id: "f2", name: "여우-새벽.mp3", kind: "mp3", unused: false },
+				{ id: "f3", name: "갑-가곡.mp3", kind: "mp3", unused: false },
+			],
+			refused: [],
+			summary: "새 곡 2 · mp3 바꾸기 1",
+			counts: { new: 1, replace: 1, same: 0, skip: 0, decide: 1 },
+			open: 1,
+			ready: false,
+			checking: { done: 12, total: 60 },
+		};
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		expect(await screen.findByText("새 곡 2 · mp3 바꾸기 1")).toBeTruthy();
+		expect(screen.getByText("정할 것 1")).toBeTruthy();
+		expect(screen.getByText("정할 것 1개를 골라 주세요")).toBeTruthy();
+		expect(screen.getByText("가수 확인 중 12/60")).toBeTruthy();
+		expect(screen.getByText("mp3만 바꾸기")).toBeTruthy();
+		expect(screen.getByText("보관함 그림을 써요")).toBeTruthy();
+		expect(screen.getByText("Nova Kim → nova kim")).toBeTruthy();
+		const go = screen.getByText("1곡 추가 · mp3 1개 바꾸기").closest("button");
+		expect(go?.disabled).toBe(true);
+		// 곡 번호 같은 속 값은 보이지 않는다
+		expect(screen.queryByText(/track_id|file:f3/)).toBeNull();
+		fireEvent.click(screen.getByText("같은 가수예요"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/ingest/answer")?.body).toEqual({
+				id: "artist:gana",
+				value: "가나",
+			}),
+		);
+		fireEvent.click(screen.getByText("그대로 두기"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/ingest/keep")?.body).toEqual({
+				id: "artist:Nova Kim",
+				keep: true,
+			}),
+		);
+	});
+	it("서버가 된다고 하면 시작할 수 있다", async () => {
+		plan = {
+			version: 4,
+			songs: [row({ key: "file:f3", kind: "replace", lyrics: null })],
+			files: [{ id: "f3", name: "여우-새벽.mp3", kind: "mp3", unused: false }],
+			refused: [],
+			summary: "새 곡 0 · mp3 바꾸기 1",
+			counts: { new: 0, replace: 1, same: 0, skip: 0, decide: 0 },
+			open: 0,
+			ready: true,
+			checking: null,
+		};
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		const go = (await screen.findByText("mp3 1개 바꾸기")).closest("button");
+		expect(go?.disabled).toBe(false);
+		expect(screen.getByText("모두 일치해요")).toBeTruthy();
+	});
+});
+
 describe("이름", () => {
 	const files = import.meta.glob(
 		["./**/*.tsx", "./**/*.ts", "!./**/*.test.*"],

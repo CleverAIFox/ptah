@@ -67,6 +67,15 @@ export type Job = {
 	problems: string[];
 	message: string;
 	left: string[];
+	/** 함께 넣기의 결과: 새 곡과 mp3 바꾸기를 따로 */
+	parts?: JobPart[];
+};
+
+export type JobPart = {
+	name: string;
+	ok: boolean;
+	message: string;
+	problems: string[];
 };
 
 export type Word = {
@@ -104,6 +113,32 @@ export type Planned = {
 	rate?: string | null;
 	exists: boolean;
 	problems: string[];
+	/** 갈래: 새 곡, mp3만 바꾸기, 이미 있어요, 넣지 않음, 정할 것. 보관함이 닫혔으면 없다 */
+	kind?: "new" | "replace" | "same" | "skip" | "decide";
+	renames?: Rename[];
+	questions?: Question[];
+	/** 보관함의 그림을 쓴다 */
+	libraryArt?: boolean;
+	notes?: string[];
+	open?: number;
+};
+
+export type Rename = {
+	id: string;
+	field: "artist" | "album";
+	before: string;
+	after: string;
+	kept: boolean;
+};
+
+export type Question = {
+	id: string;
+	kind: "exists" | "match" | "album" | "artist" | "unseen";
+	text: string;
+	options: { value: string; label: string }[];
+	answer: string | null;
+	/** 답하기 전에는 시작할 수 없다 */
+	blocking: boolean;
 };
 
 export type Plan = {
@@ -111,6 +146,15 @@ export type Plan = {
 	songs: Planned[];
 	files: Picked[];
 	refused: { name: string; why: string }[];
+	/** `새 곡 100 · mp3 바꾸기 2` */
+	summary?: string;
+	counts?: Record<"new" | "replace" | "same" | "skip" | "decide", number>;
+	/** 정할 것 수 */
+	open?: number;
+	/** 시작해도 된다(서버가 정한다) */
+	ready?: boolean;
+	/** MusicBrainz로 가수를 확인하는 중 */
+	checking?: { done: number; total: number } | null;
 };
 
 /** 고칠 값. 비운 칸(undefined)은 그대로 둔다. 앨범아트는 base64 */
@@ -231,6 +275,10 @@ export const api = {
 	assign: (file: string, song: string) =>
 		call<Plan>("/api/ingest/assign", { file, song }),
 	leave: (song: string) => call<Plan>("/api/ingest/remove", { song }),
+	decide: (id: string, value: string | null) =>
+		call<Plan>("/api/ingest/answer", { id, value }),
+	keep: (id: string, keep: boolean) =>
+		call<Plan>("/api/ingest/keep", { id, keep }),
 	clear: () => call<Plan>("/api/ingest/clear", {}),
 	add: () => call<Started>("/api/batch", {}),
 	resume: () => call<Started>("/api/batch/resume", {}),

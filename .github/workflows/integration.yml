@@ -28,7 +28,9 @@ jobs:
   # 진짜 오라클에는 붙지 않는다. 비밀번호는 돌릴 때마다 실행 번호로 만드는 시험 컨테이너 안의 값이다.
   oracle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 강제 종료 시험이 지점마다 작업 폴더를 지운 경우와 둔 경우, 두 번 켜기를 모두 본다(#69).
+    # 로컬에서 오라클 시험이 9분쯤 걸린다(2026-12-30). 공개 저장소의 러너라 돈이 들지 않는다
+    timeout-minutes: 45
     services:
       oracle:
         image: container-registry.oracle.com/database/free:latest-lite

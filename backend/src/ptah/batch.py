@@ -28,7 +28,8 @@ import logging
 import os
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,7 @@ from .finish import fingerprint
 from .ingest import LENGTH_LIMIT_SEC, Plan, Planned, mp3_seconds
 from .judge import Judge, undo
 from .layout import space
-from .library import EditRow, Full, Library, Mp3, NewSong, Refused
+from .library import Alias, EditRow, Full, Library, Mp3, NewSong, Refused
 from .lyrics import normalize
 from .objects import Objects, sha256_file
 from .polish import Ask, NotPolished, polish
@@ -102,8 +103,9 @@ class Song:
     duration_ms: int
     source: str
     mp3: str
-    art: str
+    art: str  # 넣은 그림. 보관함의 그림을 쓰면 빈 글일 수 있다
     lyrics: str  # 붙여 넣었거나 파일에서 읽은 원본. 없으면 빈 글(연주곡)
+    art_album: int | None = None  # 보관함의 그림을 쓸 앨범(ADR-0015)
 
 
 @dataclass
@@ -145,6 +147,9 @@ class State:
     folders: list[str] = field(default_factory=list)  # 고른 파일이 있던 폴더(1단계)
     left: list[str] = field(default_factory=list)  # 7단계에서 지우지 못한 것
     problems: list[str] = field(default_factory=list)
+    aliases: list[dict[str, str]] = field(
+        default_factory=list
+    )  # 곡과 함께 적을 가수 답
 
 
 @dataclass
@@ -177,6 +182,7 @@ def _read_state(work: jobs.Work) -> State:
     raw["inputs"] = [Input(**i) for i in raw["inputs"]]
     raw["songs"] = [Song(**x) for x in raw["songs"]]
     raw["made"] = [Made(**m) for m in raw["made"]]
+    raw.setdefault("aliases", [])
     return State(**raw)
 
 
@@ -191,9 +197,18 @@ def _chosen(song: Planned) -> list[Path]:
 
 
 # ── 1. 받기
-def take(plan: Plan, work: jobs.Work, tools: Tools) -> State:
+def take(
+    plan: Plan, work: jobs.Work, tools: Tools, aliases: Sequence[Alias] = ()
+) -> State:
     """고른 파일을 적는다. 읽지 못하면 멈춘다."""
-    state = State(work.id)
+    state = collect(plan, work.id, tools, aliases)
+    _write_state(work, state)
+    return state
+
+
+def collect(plan: Plan, id: str, tools: Tools, aliases: Sequence[Alias] = ()) -> State:
+    """1단계에서 적을 것(고른 파일의 경로, 크기, sha256과 곡). 아직 적지 않는다."""
+    state = State(id, aliases=[asdict(a) for a in aliases])
     paths: list[Path] = []
     for song in plan.songs:
         paths += _chosen(song)
@@ -212,7 +227,8 @@ def take(plan: Plan, work: jobs.Work, tools: Tools) -> State:
     state.folders = folders_of([Path(i.path) for i in state.inputs])
     for song in plan.songs:
         e = song.entry
-        if e and song.mp3 and song.mp3.path and song.art and song.art.path:
+        art = str(song.art.path) if song.art and song.art.path else ""
+        if e and song.mp3 and song.mp3.path and (art or song.art_album is not None):
             state.songs.append(
                 Song(
                     song.key,
@@ -222,13 +238,22 @@ def take(plan: Plan, work: jobs.Work, tools: Tools) -> State:
                     e.duration_ms,
                     e.source,
                     str(song.mp3.path),
-                    str(song.art.path),
+                    art,
                     (song.lyrics.text if song.lyrics else "").replace("\x00", ""),
+                    song.art_album,
                 )
             )
     state.step = 1
-    _write_state(work, state)
     return state
+
+
+def store(raw: dict[str, Any], tools: Tools) -> None:
+    """적어 둔 1단계(`collect`)를 묶음의 진행 기록으로 쓴다.
+
+    이어서 `resume`으로 한다.
+    """
+    work = jobs.Work(str(raw["id"]), tools.jobs_dir, tools.work_dir)
+    work.save(raw)
 
 
 # ── 2. 검사
@@ -244,7 +269,8 @@ def inspect(plan: Plan, tools: Tools) -> None:
         if song.problems:
             problems += [f"{label}: {p}" for p in song.problems]
             continue
-        if e is None or not (song.mp3 and song.mp3.path and song.art and song.art.path):
+        has_art = bool(song.art and song.art.path) or song.art_album is not None
+        if e is None or not (song.mp3 and song.mp3.path and has_art):
             problems.append(f"{label}: 노래, 곡 정보, 앨범아트 가운데 빠진 것이 있어요")
             continue
         try:
@@ -254,9 +280,10 @@ def inspect(plan: Plan, tools: Tools) -> None:
             continue
         if abs(seconds - e.duration_ms / 1000) >= LENGTH_LIMIT_SEC:
             problems.append(f"{label}: 적은 길이와 mp3 길이가 1초 이상 달라요")
-        head = Path(song.art.path).read_bytes()[:8]
-        if not (head.startswith(b"\xff\xd8\xff") or head == b"\x89PNG\r\n\x1a\n"):
-            problems.append(f"{label}: 앨범아트가 JPEG나 PNG가 아니에요")
+        if song.art_album is None and song.art and song.art.path:
+            head = Path(song.art.path).read_bytes()[:8]
+            if not (head.startswith(b"\xff\xd8\xff") or head == b"\x89PNG\r\n\x1a\n"):
+                problems.append(f"{label}: 앨범아트가 JPEG나 PNG가 아니에요")
         key = (e.artist.lower(), e.title.lower())
         if key in names:
             problems.append(f"{label}: 이 묶음에 같은 곡이 두 번 있어요")
@@ -284,7 +311,7 @@ def count_before(plan: Plan) -> list[str]:
     songs = plan.songs
     info = [s for s in songs if s.entry]
     mp3s = [s.mp3.id for s in songs if s.mp3]
-    arts = [s for s in songs if s.art]
+    arts = [s for s in songs if s.art or s.art_album is not None]
     lyrics = [s for s in songs if s.lyrics and (s.lyrics.text or s.lyrics.path)]
     sung = [s for s in lyrics if s.lyrics and s.lyrics.text.strip()]
     out: list[str] = []
@@ -356,12 +383,25 @@ def _mime(data: bytes) -> str:
     return "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
 
 
-def _finish_mp3(e: Song, text: str, folder: Path) -> tuple[Path, Path, str, mp3.Tags]:
-    """원본 mp3에 태그를 넣어 완성본을 작업 폴더에 만든다. 소리가 같은지 본다."""
+def _art_of(e: Song, lib: Library) -> bytes:
+    """넣을 그림. 보관함의 그림을 쓰기로 했으면 DB에서, 아니면 넣은 파일에서 읽는다."""
+    if e.art_album is not None:
+        found = lib.art(e.art_album)
+        if found is None:
+            raise BatchProblem(
+                3, f"{e.artist} - {e.title}: 보관함의 그림을 찾지 못했어요"
+            )
+        return found[0]
     try:
-        art = Path(e.art).read_bytes()
+        return Path(e.art).read_bytes()
     except OSError as err:
         raise BatchProblem(3, f"원본 앨범아트가 없어요: {e.art}") from err
+
+
+def _finish_mp3(
+    e: Song, text: str, folder: Path, art: bytes
+) -> tuple[Path, Path, str, mp3.Tags]:
+    """원본 mp3에 태그를 넣어 완성본을 작업 폴더에 만든다. 소리가 같은지 본다."""
     if not Path(e.mp3).exists():
         raise BatchProblem(3, f"원본 mp3가 없어요: {e.mp3}")
     art_sha = hashlib.sha256(art).hexdigest()
@@ -413,7 +453,9 @@ def process(work: jobs.Work, state: State, tools: Tools) -> State:
                 for x in result.edits
             ] + [EditRow(x.line_no, x.before, x.after, False) for x in result.rejected]
             text = _judge(result.text, edits, tools.judge, keep)
-        target, art_file, art_sha, tags = _finish_mp3(e, text, work.folder)
+        target, art_file, art_sha, tags = _finish_mp3(
+            e, text, work.folder, _art_of(e, tools.lib)
+        )
         sound = mp3.sound(target)
         finished = Mp3(
             _sha(target),
@@ -481,23 +523,23 @@ def _ask(tools: Tools, made: list[Made]) -> list[int] | None:
     )
 
 
-def _ensure_file(work: jobs.Work, state: State, m: Made) -> Path:
+def _ensure_file(work: jobs.Work, state: State, m: Made, lib: Library) -> Path:
     """완성본이 작업 폴더에 없으면(날아감) 원본으로 다시 만든다. 이름이 같아야 한다."""
     target = work.folder / m.file
     art_file = work.folder / m.art_file
     if target.exists() and art_file.exists():
         return target
     song = next(e for e in state.songs if e.key == m.key)
-    target, _, _, _ = _finish_mp3(song, m.lyrics or "", work.folder)
+    target, _, _, _ = _finish_mp3(song, m.lyrics or "", work.folder, _art_of(song, lib))
     if _sha(target) != m.mp3["key"]:
         raise BatchProblem(4, f"{m.artist} - {m.title}: 다시 만든 mp3가 달라요")
     return target
 
 
-def _songs(work: jobs.Work, state: State) -> list[NewSong]:
+def _songs(work: jobs.Work, state: State, lib: Library) -> list[NewSong]:
     out = []
     for m in state.made:
-        _ensure_file(work, state, m)
+        _ensure_file(work, state, m, lib)
         out.append(
             NewSong(
                 m.title,
@@ -537,7 +579,7 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
             tools.progress(
                 4, STEPS[3], i - 1, len(state.made), f"{m.artist} - {m.title}"
             )
-            path = _ensure_file(work, state, m)
+            path = _ensure_file(work, state, m, tools.lib)
             key = str(m.mp3["key"])
             jobs.retry(
                 lambda key=key, path=path: tools.objects.put(key, path),
@@ -551,7 +593,7 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
                 or b"".join(head.body) != (path.read_bytes()[:10])
             ):
                 raise BatchProblem(4, f"{m.artist} - {m.title}: 올린 mp3가 달라요")
-        songs = _songs(work, state)
+        songs = _songs(work, state, tools.lib)
     except BatchProblem:
         _cancel(work, state, tools)
         raise
@@ -569,7 +611,8 @@ def save(work: jobs.Work, state: State, tools: Tools) -> State:
     _write_state(work, state)  # 커밋 전에 적는다. 다시 켜면 먼저 묻는다
     for attempt in range(_RETRIES):
         try:
-            return _saved(work, state, tools.lib.add(songs))
+            aliases = [Alias(**a) for a in state.aliases]
+            return _saved(work, state, tools.lib.add(songs, aliases))
         except Refused as e:  # 규칙 위반: 처음 시도면 커밋되지 않았다
             return _refused(work, state, tools, unsure, e)
         except Exception as e:  # 커밋됐는지 모른다
@@ -901,13 +944,37 @@ def clean(work: jobs.Work, state: State, tools: Tools) -> State:
     return state
 
 
-def run(plan: Plan, tools: Tools) -> State:
-    """일곱 단계를 차례로 한다. 멈추면 BatchProblem에 단계와 까닭이 있다."""
-    work = jobs.Work(jobs.new_id(KIND), tools.jobs_dir, tools.work_dir).lock()
+@contextmanager
+def _timed(step: int, songs: int) -> Iterator[None]:
+    """단계마다 걸린 초와 곡 수를 기록(ptah.log)에 남긴다. 곡 이름은 적지 않는다."""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        log.info(
+            "노래 추가 %d단계(%s): %.1f초, 곡 %d",
+            step,
+            STEPS[step - 1],
+            time.monotonic() - started,
+            songs,
+        )
+
+
+def run(
+    plan: Plan, tools: Tools, id: str | None = None, aliases: Sequence[Alias] = ()
+) -> State:
+    """일곱 단계를 차례로 한다. 멈추면 BatchProblem에 단계와 까닭이 있다.
+
+    `id`를 주면 그 이름으로 기록한다(함께 넣기가 먼저 정해 둔다). `aliases`는 곡과
+    같은 트랜잭션에 적을 가수 답이다.
+    """
+    work = jobs.Work(id or jobs.new_id(KIND), tools.jobs_dir, tools.work_dir).lock()
     try:
         try:
-            state = take(plan, work, tools)
-            inspect(plan, tools)
+            with _timed(1, len(plan.songs)):
+                state = take(plan, work, tools, aliases)
+            with _timed(2, len(plan.songs)):
+                inspect(plan, tools)
         except BatchProblem:
             work.finish()  # 저장한 것이 없다
             raise
@@ -953,14 +1020,19 @@ def _go(work: jobs.Work, state: State, tools: Tools) -> State:
             raise BatchProblem(
                 3, "고른 뒤 바뀌었거나 없어진 파일이 있어요. 다시 골라 주세요", changed
             )
-        state = process(work, state, tools)
+        with _timed(3, len(state.songs)):
+            state = process(work, state, tools)
     if state.step < 4:
-        state = save(work, state, tools)
+        with _timed(4, len(state.songs)):
+            state = save(work, state, tools)
     if state.step < 5:
-        state = back_up(work, state, tools)
+        with _timed(5, len(state.songs)):
+            state = back_up(work, state, tools)
     if state.step < 6:
-        state = compare(work, state, tools)
-    return clean(work, state, tools)
+        with _timed(6, len(state.songs)):
+            state = compare(work, state, tools)
+    with _timed(7, len(state.songs)):
+        return clean(work, state, tools)
 
 
 def abandon(id: str, tools: Tools) -> None:

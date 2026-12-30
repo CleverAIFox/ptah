@@ -19,6 +19,8 @@ from ptah import db
 OWNER = "PTAH_OWNER_T"
 APP = "PTAH_APP_T"
 CLEAR = (
+    "artist_alias_change",
+    "artist_alias",
     "lyrics_edit",
     "track_change",
     "change_set",

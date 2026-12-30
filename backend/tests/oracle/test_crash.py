@@ -129,6 +129,11 @@ def _start(
     shutil.rmtree(src)
     _back_up(lib, objects, bucket, where)
     args["ids"] = ids
+    if scenario == "mixed":  # 새 곡 둘과, 목록에 없는 바꿀 mp3를 한 폴더에
+        _originals(root / "in")
+        swap = root / "in" / "노래" / "갑-가.mp3"  # 앱이 내려받은 이름 그대로
+        swap.write_bytes(fake_mp3(180, take=7))
+        swap.with_name(f"._{swap.name}").write_bytes(b"apple double")
     if scenario == "replace":
         (root / "in").mkdir()
         new = root / "in" / "갑-가 (새 녹음).mp3"
@@ -185,7 +190,7 @@ def _state(root: Path, lib: Library) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "scenario", ["add", "edit", "replace", "delete", "undo", "renew"]
+    "scenario", ["add", "edit", "replace", "delete", "undo", "renew", "mixed"]
 )
 def test_killed_anywhere_ends_like_one_go(
     scenario: str, lib: Library, oracle_owner: oracledb.Connection, tmp_path: Path
@@ -196,8 +201,13 @@ def test_killed_anywhere_ends_like_one_go(
     points = int((root / "points.txt").read_text())
     want = _state(root, lib)
     assert want["records"] == [] and want["work"] == []  # 한 번에 끝내도 흔적이 없다
-    if scenario == "add":
+    if scenario in ("add", "mixed"):
         assert want["originals"] == ["없음"]  # 찌꺼기, 빈 폴더, 폴더의 짝까지 지웠다
+    if scenario == "mixed":  # 새 곡 둘이 들고, 바꾼 곡은 소리만 바뀌었다
+        rows = {r["title"]: r for r in lib.songs()}
+        assert sorted(rows) == ["가", "가곡", "나", "나곡"]
+        assert rows["가"]["sound_sha256"] != rows["나"]["sound_sha256"]
+        assert rows["가"]["artist"] == "갑" and rows["가"]["album"] == "앨범"
     if scenario == "replace":
         assert want["originals"] == []  # 고른 mp3와 그 짝을 지웠다
     assert want["backup_leftovers"] == [] and want["violations"] == []
@@ -209,12 +219,17 @@ def test_killed_anywhere_ends_like_one_go(
             assert resample.sample_rate(path) == 48000
     assert points >= 2
     for k in range(1, points + 1):
-        args = _start(scenario, root, lib, oracle_owner)
-        assert _child({**args, "phase": "do", "crash_at": k}) == KILLED, k
-        shutil.rmtree(root / "work", ignore_errors=True)  # Caches가 날아가도
-        assert _child({**args, "phase": "recover"}) == 0, k
-        got = _state(root, lib)
-        assert got == want, f"{scenario}: {k}/{points} 지점({'앞' if k % 2 else '뒤'})"
+        where = f"{scenario}: {k}/{points} 지점({'앞' if k % 2 else '뒤'})"
+        for wipe in (True, False):  # Caches가 날아가도, 그대로 남아도
+            args = _start(scenario, root, lib, oracle_owner)
+            assert _child({**args, "phase": "do", "crash_at": k}) == KILLED, k
+            if wipe:
+                shutil.rmtree(root / "work", ignore_errors=True)
+            assert _child({**args, "phase": "recover"}) == 0, k
+            got = _state(root, lib)
+            assert got == want, f"{where}, 작업 폴더 {'지움' if wipe else '둠'}"
+            assert _child({**args, "phase": "recover"}) == 0, k  # 한 번 더 켜도
+            assert _state(root, lib) == got, f"{where}: 두 번째로 켰더니 달라짐"
 
 
 # ── 한 프로세스 안에서: 커밋됐는데 답만 잃음 / 커밋 안 됨

@@ -1,7 +1,7 @@
 """명령줄 입구. 화면과 같은 보관함(오라클)을 쓴다(ADR-0013).
 
 곡을 넣고 고치는 일은 앱 화면에서 한다. 명령줄에는 앱 켜기, 오라클 준비,
-골든셋 재기, 확인 도장(`unverified`, `verify`)만 남았다.
+마이그레이션(`migrate`), 골든셋 재기, 확인 도장(`unverified`, `verify`)만 남았다.
 """
 
 import argparse
@@ -115,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
         "oracle-setup", help="오라클 자원을 만들거나 확인한다(브라우저 로그인으로)"
     )
     setup.add_argument("--check", action="store_true", help="만들지 않고 확인만")
+    sub.add_parser(
+        "migrate",
+        help="키체인의 지갑과 표 주인 비밀번호로 표 모양만 맞춘다",
+    )
     args = ap.parse_args(argv)
     try:
         if args.command == "app":
@@ -131,6 +135,10 @@ def main(argv: list[str] | None = None) -> int:
             from .setup_oracle import main as setup_main
 
             return setup_main(["--check"] if args.check else [])
+        if args.command == "migrate":
+            from .setup_oracle import migrate_only
+
+            return migrate_only()
         if args.command == "golden":
             return _golden()
         if args.command == "unverified":

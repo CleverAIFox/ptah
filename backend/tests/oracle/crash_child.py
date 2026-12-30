@@ -26,7 +26,7 @@ from pathlib import Path
 import oracledb
 from fakes import picked, spelling
 
-from ptah import archive, backup, batch, edits, jobs, renew
+from ptah import archive, backup, batch, classify, edits, jobs, renew, together
 from ptah.library import Change, Library
 from ptah.objects import DirObjects
 
@@ -229,6 +229,18 @@ if args["phase"] == "do":
             new_mp3=new,
             bucket=bucket,
         )
+    elif scenario == "mixed":  # 새 곡과 목록에 없는 바꿀 mp3를 한 번에(ADR-0015)
+        folders = sorted(d for d in (root / "in").rglob("*") if d.is_dir())
+        plan = picked(root / "in", *folders).plan()
+        shelf = classify.Shelf.read(lib.songs(), lib.aliases())
+        listen = root / "listen"
+        ears = classify.Ears(lambda: listen.mkdir(exist_ok=True) or listen)
+        done = classify.sort(plan, shelf, classify.Answers(), ears)
+        assert done.ready and len(done.swaps) == 1, [r.problems for r in done.rows]
+        kept = [Path(f.path) for f in done.left if f.path]
+        together.run(
+            classify.batch_plan(plan, done), done.swaps, tools, done.aliases, kept
+        )
     elif scenario == "renew":  # 이미 있는 곡을 지금 규칙으로 다시 만든다
         renew.run(lib, objects, bucket, where)
     elif scenario == "delete":
@@ -240,10 +252,13 @@ if args["phase"] == "do":
     else:
         raise SystemExit(f"모르는 일: {scenario}")
 else:  # 다시 켰다
+    together.restore(tools)  # 맨 먼저: 묶음의 기록을 쓰기 전에 꺼졌으면 지금 쓴다
     jobs.sweep(where.jobs_dir, where.work_dir)
     waiting = edits.recover(lib, objects, where, bucket)
     for id in batch.pending(where.jobs_dir):
         batch.resume(id, tools)  # 사용자가 "계속"을 누른다
+    for id in together.pending(where.jobs_dir):
+        together.resume(id, tools)  # 남은 mp3 바꾸기를 잇고 폴더를 훑는다
     if jobs.unfinished(renew.KIND, where.jobs_dir):
         renew.run(lib, objects, bucket, where)  # 다시 돌리면 잇는다
     if waiting:

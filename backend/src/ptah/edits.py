@@ -361,11 +361,13 @@ def edit(
     where: Where | None = None,
     new_mp3: Path | None = None,
     bucket: backup.Bucket | None = None,
+    job_id: str | None = None,
 ) -> int:
     """여러 곡을 고치고 mp3를 다시 만든다. 되돌리기 번호를 돌려준다.
 
     `new_mp3`가 있으면 한 곡의 mp3를 그 파일로 바꾼다. 그때는 백업(`bucket`),
-    대조, 고른 파일 지우기까지 한다.
+    대조, 고른 파일 지우기까지 한다. `job_id`를 주면 그 이름으로 기록한다
+    (함께 넣기가 먼저 정해 둔다).
 
     Raises:
         EditProblem: 실패했다. 저장 전이면 아무것도 바뀌지 않았다.
@@ -377,7 +379,8 @@ def edit(
         raise EditProblem("고를 곡이 없어요")
     if new_mp3 is not None and (len(ids) != 1 or bucket is None):
         raise EditProblem("mp3는 한 곡씩 바꿔요")
-    work = jobs.Work(jobs.new_id("수정"), where.jobs_dir, where.work_dir).lock()
+    work = jobs.Work(job_id or jobs.new_id("수정"), where.jobs_dir, where.work_dir)
+    work.lock()
     try:
         record: dict[str, Any] = {
             "kind": "수정",

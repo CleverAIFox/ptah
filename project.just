@@ -1,7 +1,7 @@
 # Ptah만의 레시피. justfile 끝의 import? 'project.just'로 읽힌다.
 
 # Ptah 명령. 예: just ptah app, just ptah unverified, just ptah verify "가수 - 곡명", just ptah golden,
-# just ptah oracle-setup --check
+# just ptah oracle-setup --check, just ptah migrate(표 모양만 맞춤)
 ptah *args:
     @uv run --directory backend ptah "$@"
 

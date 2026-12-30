@@ -245,7 +245,15 @@ def test_batch_through_the_server(parts, folder: Path) -> None:  # noqa: ANN001,
     assert c.post("/api/batch", json={}).json() == {"command": "노래 추가"}
     job = wait(c, lambda j: j["code"] is not None, "job")
     assert job["code"] == 0, job
-    assert job["message"] == "3곡을 추가했어요" and job["step"] == 7
+    assert job["message"] == "새 곡 3곡을 추가했어요" and job["step"] == 7
+    assert job["parts"] == [
+        {
+            "name": "새 곡",
+            "ok": True,
+            "message": "새 곡 3곡을 추가했어요",
+            "problems": [],
+        }
+    ]
     assert len(c.get("/api/songs").json()) == 3
     assert c.get("/api/status").json()["pending"] == []
     assert [p for p in folder.iterdir() if p.suffix == ".mp3"] == []  # 대조 뒤 지웠다

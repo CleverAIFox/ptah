@@ -9,7 +9,14 @@ import {
 	XIcon,
 } from "lucide-react";
 import { type ComponentType, useCallback, useEffect, useState } from "react";
-import { api, type FileKind, type OneSong, type Plan, Problem } from "@/api";
+import {
+	api,
+	type FileKind,
+	type OneSong,
+	type Plan,
+	type Planned,
+	Problem,
+} from "@/api";
 import { Bar } from "@/common";
 import { Button } from "@/ui/button";
 import {
@@ -121,17 +128,37 @@ export function Add({
 	const of = (k: FileKind) => plan.files.filter((f) => f.kind === k);
 	const has = (k: FileKind) => of(k).length > 0;
 	const wrong = plan.songs.filter((s) => s.problems.length);
+	const deciding = plan.songs.filter((s) => (s.open ?? 0) > 0);
+	const open = plan.open ?? 0;
+	// 보관함이 열려 있으면 서버가 갈래를 나눈다: 보관함에 있는 곡은 mp3만 있어도 되고,
+	// 보관함의 그림을 쓰는 앨범은 그림 파일이 없어도 된다(ADR-0015)
+	const sorted = plan.ready !== undefined;
 	// 한 곡으로 넣은 곡은 곡 정보 파일이 없어도 된다
-	const missing = SLOTS.filter((s) =>
-		s.kind === "list" ? !plan.songs.length : !has(s.kind),
-	);
-	const rows = only === "all" ? plan.songs : wrong;
+	const missing = sorted
+		? []
+		: SLOTS.filter((s) =>
+				s.kind === "list" ? !plan.songs.length : !has(s.kind),
+			);
+	const rows =
+		only === "bad" ? wrong : only === "decide" ? deciding : plan.songs;
 	const unused = plan.files.filter((f) => f.unused && f.kind !== "list");
-	const ready =
-		missing.length === 0 &&
-		wrong.length === 0 &&
-		plan.songs.length > 0 &&
-		!unused.length;
+	const ready = sorted
+		? Boolean(plan.ready)
+		: missing.length === 0 &&
+			wrong.length === 0 &&
+			plan.songs.length > 0 &&
+			!unused.length;
+	const counts = plan.counts;
+	const label = !counts
+		? plan.songs.length
+			? `${plan.songs.length}곡 추가`
+			: "추가"
+		: [
+				counts.new ? `${counts.new}곡 추가` : "",
+				counts.replace ? `mp3 ${counts.replace}개 바꾸기` : "",
+			]
+				.filter(Boolean)
+				.join(" · ") || "추가";
 	const message = !plan.files.length
 		? ""
 		: missing.length
@@ -140,7 +167,11 @@ export function Add({
 				? `${wrong.length}곡을 확인해 주세요. 아직 추가하지 않았어요`
 				: unused.length
 					? `${unused.length}개 파일이 어느 곡의 것인지 골라 주세요`
-					: "모두 일치해요";
+					: open
+						? `정할 것 ${open}개를 골라 주세요`
+						: ready
+							? "모두 일치해요"
+							: "추가할 곡이 없어요";
 	const count = (k: FileKind) =>
 		k === "list" ? plan.songs.length : of(k).length;
 	const names = (k: FileKind) => {
@@ -262,7 +293,7 @@ export function Add({
 								))}
 							</div>
 						)}
-						{has("list") &&
+						{(has("list") || plan.songs.length > 0) &&
 							unused.map((f) => (
 								<div
 									key={f.id}
@@ -291,18 +322,28 @@ export function Add({
 									</NativeSelect>
 								</div>
 							))}
-						{has("list") && (
+						{(has("list") || plan.songs.length > 0) && (
 							<div className="mt-5">
-								<Tabs value={only} onValueChange={setOnly} className="mb-2">
-									<TabsList>
-										<TabsTrigger value="all">
-											전체 {plan.songs.length}
-										</TabsTrigger>
-										<TabsTrigger value="bad">
-											확인 필요 {wrong.length}
-										</TabsTrigger>
-									</TabsList>
-								</Tabs>
+								<div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+									<Tabs value={only} onValueChange={setOnly}>
+										<TabsList>
+											<TabsTrigger value="all">
+												전체 {plan.songs.length}
+											</TabsTrigger>
+											{sorted && (
+												<TabsTrigger value="decide">정할 것 {open}</TabsTrigger>
+											)}
+											<TabsTrigger value="bad">
+												확인 필요 {wrong.length}
+											</TabsTrigger>
+										</TabsList>
+									</Tabs>
+									{plan.summary && (
+										<span className="text-muted-foreground tabular-nums">
+											{plan.summary}
+										</span>
+									)}
+								</div>
 								<Table>
 									<TableHeader>
 										<TableRow>
@@ -323,6 +364,7 @@ export function Add({
 													<div className="text-muted-foreground text-[13px]">
 														{s.artist}
 													</div>
+													<Sorting song={s} run={run} />
 													{s.problems.map((p) => (
 														<div
 															key={p}
@@ -341,6 +383,8 @@ export function Add({
 												</TableCell>
 												<TableCell>
 													{!has("mp3") ? (
+														<Wait />
+													) : s.kind === "same" || s.kind === "skip" ? (
 														<Wait />
 													) : s.mp3 ? (
 														<>
@@ -361,7 +405,13 @@ export function Add({
 													)}
 												</TableCell>
 												<TableCell>
-													{!has("art") ? (
+													{!isNew(s) ? (
+														<Wait />
+													) : s.libraryArt ? (
+														<span className="text-muted-foreground text-[13px]">
+															보관함 그림
+														</span>
+													) : !has("art") ? (
 														<Wait />
 													) : s.art ? (
 														<Ok />
@@ -370,7 +420,7 @@ export function Add({
 													)}
 												</TableCell>
 												<TableCell>
-													{!has("lyrics") ? (
+													{!isNew(s) || !has("lyrics") ? (
 														<Wait />
 													) : s.lyrics ? (
 														<Ok />
@@ -389,7 +439,7 @@ export function Add({
 													)}
 												</TableCell>
 												<TableCell>
-													{s.problems.length > 0 && (
+													{s.problems.length > 0 && s.kind !== "replace" && (
 														<Button
 															variant="ghost"
 															size="sm"
@@ -423,6 +473,11 @@ export function Add({
 					}
 				>
 					{message}
+					{plan.checking && (
+						<span className="text-muted-foreground ml-3 tabular-nums">
+							가수 확인 중 {plan.checking.done}/{plan.checking.total}
+						</span>
+					)}
 				</span>
 				<div className="ml-auto flex gap-2">
 					<Button variant="ghost" onClick={back}>
@@ -439,7 +494,7 @@ export function Add({
 							}
 						}}
 					>
-						{plan.songs.length ? `${plan.songs.length}곡 추가` : "추가"}
+						{label}
 					</Button>
 				</div>
 			</footer>
@@ -448,6 +503,81 @@ export function Add({
 				close={() => setPaste(null)}
 				apply={(kind, text) => run(api.paste(kind, text))}
 			/>
+		</>
+	);
+}
+
+/** 새 곡으로 넣는 줄(보관함이 닫혀 갈래가 없을 때도). */
+const isNew = (s: Planned) =>
+	!s.kind || s.kind === "new" || s.kind === "decide";
+
+const KIND: Record<string, string> = {
+	replace: "mp3만 바꾸기",
+	same: "이미 있어요",
+	skip: "넣지 않아요",
+};
+
+/** 줄의 갈래, 표기 바꾸기, 정할 것, 알림. */
+function Sorting({
+	song: s,
+	run,
+}: {
+	song: Planned;
+	run: (w: Promise<Plan>) => Promise<void>;
+}) {
+	return (
+		<>
+			{s.kind && KIND[s.kind] && (
+				<div className="text-primary mt-0.5 text-[13px] font-medium">
+					{KIND[s.kind]}
+				</div>
+			)}
+			{s.notes?.map((n) => (
+				<div key={n} className="text-muted-foreground mt-0.5 text-[13px]">
+					{n}
+				</div>
+			))}
+			{s.renames?.map((r) => (
+				<div
+					key={r.id}
+					className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2 text-[13px]"
+				>
+					<span className={r.kept ? "line-through" : ""}>
+						{r.before} → {r.after}
+					</span>
+					<Button
+						variant="ghost"
+						size="xs"
+						onClick={() => run(api.keep(r.id, !r.kept))}
+					>
+						{r.kept ? "바꾸기" : "그대로 두기"}
+					</Button>
+				</div>
+			))}
+			{s.questions?.map((q) => (
+				<div key={q.id} className="mt-1 flex flex-col gap-1">
+					<span
+						className={`text-[13px] ${q.blocking && q.answer === null ? "text-warn font-medium" : "text-muted-foreground"}`}
+					>
+						{q.text}
+					</span>
+					<div className="flex flex-wrap gap-1.5">
+						{q.options.map((o) => (
+							<Button
+								key={o.value}
+								size="xs"
+								variant={q.answer === o.value ? "default" : "outline"}
+								aria-pressed={q.answer === o.value}
+								onClick={() =>
+									run(api.decide(q.id, q.answer === o.value ? null : o.value))
+								}
+							>
+								{o.label}
+							</Button>
+						))}
+					</div>
+				</div>
+			))}
 		</>
 	);
 }

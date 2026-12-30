@@ -8,9 +8,9 @@ from pathlib import Path
 import oracledb
 import pytest
 
-from ptah import db
+from ptah import db, keychain, setup_oracle
 
-from .conftest import APP
+from .conftest import APP, DSN, OWNER, PASSWORD
 
 
 def test_again_changes_nothing(oracle_owner: oracledb.Connection) -> None:
@@ -83,3 +83,35 @@ def test_broken_trigger_stops(
         assert "9999" not in db.applied(oracle_owner, "PTAH_OWNER_T")
     finally:
         oracle_owner.cursor().execute("DROP TRIGGER broken_t")
+
+
+def test_migrate_command_needs_every_keychain_item(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        keychain, "read", lambda name: None if name.endswith("owner-password") else "v"
+    )
+
+    def never() -> None:
+        raise AssertionError("키체인이 모자라면 DB에 닿지 않는다")
+
+    assert setup_oracle.migrate_only(never, never, APP) == 1
+    assert "ptah-db-owner-password" in capsys.readouterr().out
+
+
+def test_migrate_command_reports_counts_only(
+    oracle_owner: oracledb.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(keychain, "read", lambda name: "secret-value")
+    woke: list[bool] = []
+    got = setup_oracle.migrate_only(
+        lambda: oracledb.connect(user=OWNER, password=PASSWORD, dsn=DSN),
+        lambda: woke.append(True),
+        APP,
+    )
+    out = capsys.readouterr().out
+    assert got == 0 and woke == [True]
+    assert "새로 할 것 없음" in out and "원래 표의 줄 수가 그대로" in out
+    assert "secret-value" not in out
