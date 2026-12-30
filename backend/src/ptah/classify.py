@@ -135,9 +135,15 @@ class Heard:
 
 
 type Probe = Callable[[Path], Heard]
-type Hints = Callable[
-    [str], list[str] | None
-]  # 처음 보는 이름 → 같은 가수의 다른 이름들(아직 모르면 None)
+
+
+class Unchecked:
+    """MusicBrainz에 묻지 못했다(503이 이어짐, 인터넷 없음). 「후보 없음」과 다르다."""
+
+
+UNCHECKED = Unchecked()
+# 처음 보는 이름 → 같은 가수의 다른 이름들(아직 모르면 None, 묻지 못했으면 UNCHECKED)
+type Hints = Callable[[str], list[str] | Unchecked | None]
 
 
 def no_hints(_name: str) -> list[str] | None:
@@ -157,6 +163,10 @@ class NoLookup:
     def progress(self, _waiting: int) -> dict[str, int] | None:
         """확인 중인 것이 없다."""
         return None
+
+    def again(self) -> int:
+        """다시 물을 것이 없다."""
+        return 0
 
 
 @dataclass
@@ -294,6 +304,7 @@ class Sorted:
     left: list[Picked]  # 이번 일에서 뺀 파일(지우지 않는다)
     unused: set[str]  # 아직 어느 곡의 것도 아닌 파일
     waiting: int = 0  # MusicBrainz 답을 아직 모르는 이름 수
+    unchecked: int = 0  # MusicBrainz에 묻지 못한 이름 수(「확인하지 못한 가수 N명」)
 
     @property
     def open(self) -> int:
@@ -363,6 +374,7 @@ class _Names:
         self.first_album: dict[str, str] = {}
         self.aliases: dict[str, Alias] = {}
         self.unknown: set[str] = set()  # MusicBrainz 답을 아직 모르는 이름
+        self.unchecked: set[str] = set()  # MusicBrainz에 묻지 못한 이름
 
     def remember(self, entries: Iterable[Entry]) -> None:
         """목록의 차례로 먼저 적힌 표기를 적는다."""
@@ -439,6 +451,9 @@ class _Names:
         hinted = self.hints(p)
         if hinted is None:
             self.unknown.add(p)
+        if isinstance(hinted, Unchecked):
+            self.unchecked.add(p)
+            hinted = None
         for other in hinted or []:  # 같은 가수의 다른 이름 → 보관함의 그 가수
             for c in self.shelf.person_key.get(alias_key(other), []):
                 if c not in out:
@@ -665,6 +680,7 @@ def sort(
         left,
         unused,
         len(names.unknown),
+        len(names.unchecked),
     )
 
 

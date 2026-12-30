@@ -155,6 +155,8 @@ export type Plan = {
 	ready?: boolean;
 	/** MusicBrainz로 가수를 확인하는 중 */
 	checking?: { done: number; total: number } | null;
+	/** MusicBrainz에 묻지 못한 가수 수(「후보 없음」과 다르다) */
+	unchecked?: number;
 };
 
 /** 고칠 값. 비운 칸(undefined)은 그대로 둔다. 앨범아트는 base64 */
@@ -279,6 +281,7 @@ export const api = {
 		call<Plan>("/api/ingest/answer", { id, value }),
 	keep: (id: string, keep: boolean) =>
 		call<Plan>("/api/ingest/keep", { id, keep }),
+	recheck: () => call<Plan>("/api/ingest/recheck", {}),
 	clear: () => call<Plan>("/api/ingest/clear", {}),
 	add: () => call<Started>("/api/batch", {}),
 	resume: () => call<Started>("/api/batch/resume", {}),

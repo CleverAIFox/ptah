@@ -448,6 +448,58 @@ describe("노래 추가: 보관함과 맞추기", () => {
 			}),
 		);
 	});
+	it("가수 확인이 끝나기 전에 시작하면 한 번 묻는다", async () => {
+		plan = {
+			version: 5,
+			songs: [row({ key: "s1" })],
+			files: [{ id: "f1", name: "노래.txt", kind: "list", unused: false }],
+			refused: [],
+			summary: "새 곡 1 · mp3 바꾸기 0",
+			counts: { new: 1, replace: 0, same: 0, skip: 0, decide: 0 },
+			open: 0,
+			ready: true,
+			checking: { done: 2, total: 5 },
+		};
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		fireEvent.click(await screen.findByText("1곡 추가"));
+		expect(
+			await screen.findByText(
+				"가수 확인이 아직 안 끝났어요. 그대로 시작할까요?",
+			),
+		).toBeTruthy();
+		expect(calls.find((c) => c.path === "/api/batch")).toBeUndefined();
+		fireEvent.click(screen.getByText("그대로 시작"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/batch")).toBeTruthy(),
+		);
+	});
+	it("확인하지 못한 가수는 따로 세고 다시 확인할 수 있다", async () => {
+		plan = {
+			version: 6,
+			songs: [row({ key: "s1" })],
+			files: [{ id: "f1", name: "노래.txt", kind: "list", unused: false }],
+			refused: [],
+			summary: "새 곡 1 · mp3 바꾸기 0",
+			counts: { new: 1, replace: 0, same: 0, skip: 0, decide: 0 },
+			open: 0,
+			ready: true,
+			checking: null,
+			unchecked: 3,
+		};
+		render(<App />);
+		fireEvent.click((await screen.findAllByText("노래 추가"))[0]);
+		expect(await screen.findByText(/확인하지 못한 가수 3명/)).toBeTruthy();
+		fireEvent.click(screen.getByText("다시 확인"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/ingest/recheck")).toBeTruthy(),
+		);
+		// 확인이 끝났으면 묻지 않고 바로 시작한다
+		fireEvent.click(screen.getByText("1곡 추가"));
+		await waitFor(() =>
+			expect(calls.find((c) => c.path === "/api/batch")).toBeTruthy(),
+		);
+	});
 	it("서버가 된다고 하면 시작할 수 있다", async () => {
 		plan = {
 			version: 4,

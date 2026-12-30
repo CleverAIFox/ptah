@@ -891,6 +891,7 @@ def create_app(
         out["open"] = done.open
         out["ready"] = done.ready
         out["checking"] = hints.progress(done.waiting)
+        out["unchecked"] = done.unchecked  # 「확인하지 못한 가수 N명」
         return out
 
     @app.get("/api/ingest")
@@ -943,6 +944,12 @@ def create_app(
     @app.post("/api/ingest/answer")
     def decide(body: Answer) -> dict[str, object]:
         basket.answer(body.id, body.value)
+        return guard(plan)
+
+    @app.post("/api/ingest/recheck")
+    def recheck() -> dict[str, object]:
+        """확인하지 못한 가수를 MusicBrainz에 다시 묻는다(「다시 확인」)."""
+        hints.again()
         return guard(plan)
 
     @app.post("/api/ingest/keep")
