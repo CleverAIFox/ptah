@@ -33,7 +33,7 @@ check-python:
 # Node 린트·타입 검사·시험
 [group('매일')]
 check-node:
-    cd frontend && pnpm exec biome ci . && pnpm exec tsc --noEmit && pnpm run --if-present test
+    cd frontend && pnpm exec biome ci . && pnpm exec tsc -b --noEmit && pnpm run --if-present test
 
 # 화면 기본 깔기(한 번): shadcn/ui 공식 CLI(Base UI, Luma), Pretendard, 여우 테마(scripts/ui_init.py)
 [group('가끔')]
