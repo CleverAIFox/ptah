@@ -15,7 +15,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    runs-on: macos-15 # macos-26은 러너가 모자라 자주 시작하지 못한다(2026-12-30)
+    # 러너 부족은 macos-15와 macos-26 모두에서 보고됐다(actions/runner-images#15291).
+    # macos-15는 2027-11-29에 지원이 끝나므로 26을 쓴다(actions/runner-images#15456)
+    runs-on: macos-26
     timeout-minutes: 40
     permissions:
       contents: write # 릴리스를 만든다
